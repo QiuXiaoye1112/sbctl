@@ -530,6 +530,8 @@ delete_certificate() {
 renew_one_certificate() {
   local identifier=$1 __result_var=${2:-} cert_name validation owner before_serial="" after_serial="" changed=0 was_active=0 renewal_result_internal=failed
   local transaction cert_target key_target
+  local pre_hook post_hook renew_status=0
+  local -a certbot_args
   meta_cert_exists "$identifier" || { warn "证书不在托管列表：$identifier"; [[ -z $__result_var ]] || printf -v "$__result_var" '%s' failed; return 1; }
   cert_name=$(meta_cert_get_field "$identifier" certName); validation=$(meta_cert_get_field "$identifier" validation)
   cert_target="${CERT_DIR}/${identifier}.crt"; key_target="${CERT_DIR}/${identifier}.key"
@@ -570,6 +572,7 @@ renew_one_certificate() {
   fi
 
   # Non-Cloudflare paths
+  certbot_args=(renew --cert-name "$cert_name" --quiet)
   case $validation in
     dns-manual|legacy|imported)
       warn "${identifier}: 当前类型不能自动续期，请重新签发/导入。"
@@ -578,23 +581,43 @@ renew_one_certificate() {
       ;;
     http-standalone)
       owner=$(detect_port80_owner)
-      case $owner in free) :;; sing-box) if service_is_active; then service_stop || { warn "无法停止 sing-box，续期已中止。"; return 1; }; was_active=1; CERT_STOPPED_SERVICE=1; fi;; *) warn "${identifier}: 80 端口被占用，自动续期阻塞。"; [[ -z $__result_var ]] || printf -v "$__result_var" '%s' blocked; return 0;; esac
+      case $owner in
+        free) ;;
+        sing-box)
+          if service_is_active; then
+            pre_hook=$(service_hook_command stop) && post_hook=$(service_hook_command start) || {
+              warn "无法生成 sing-box 续期钩子。"; return 1;
+            }
+            certbot_args+=(--pre-hook "$pre_hook" --post-hook "$post_hook")
+            was_active=1
+          fi
+          ;;
+        *)
+          warn "${identifier}: 80 端口被占用，自动续期阻塞。"
+          [[ -z $__result_var ]] || printf -v "$__result_var" '%s' blocked
+          return 0
+          ;;
+      esac
       ;;
     nginx) :;;
     *) warn "${identifier}: 未知验证方式 ${validation}。"; [[ -z $__result_var ]] || printf -v "$__result_var" '%s' failed; return 1;;
   esac
   if [[ ! -x $CERTBOT_BIN ]]; then
-    if ((was_active)) && service_start; then CERT_STOPPED_SERVICE=0; fi
     warn "Certbot 环境缺失，请重新执行证书签发。"; [[ -z $__result_var ]] || printf -v "$__result_var" '%s' failed; return 1
   fi
   [[ -r $CERTBOT_CONFIG_DIR/live/${cert_name}/fullchain.pem ]] && before_serial=$(openssl x509 -in "$CERTBOT_CONFIG_DIR/live/${cert_name}/fullchain.pem" -noout -serial 2>/dev/null || true)
-  if ! certbot_cmd renew --cert-name "$cert_name" --quiet; then
-    if ((was_active)) && service_start; then CERT_STOPPED_SERVICE=0; fi
-    warn "证书续期失败：${identifier}"; [[ -z $__result_var ]] || printf -v "$__result_var" '%s' failed; return 1
-  fi
+  if ((was_active)); then CERT_STOPPED_SERVICE=1; fi
+  certbot_cmd "${certbot_args[@]}" || renew_status=$?
   if ((was_active)); then
-    if ! service_start; then warn "续期后无法恢复 sing-box 服务。"; return 1; fi
+    if ! service_is_active && ! service_start; then
+      warn "续期后无法恢复 sing-box 服务。"
+      [[ -z $__result_var ]] || printf -v "$__result_var" '%s' failed
+      return 1
+    fi
     CERT_STOPPED_SERVICE=0
+  fi
+  if ((renew_status != 0)); then
+    warn "证书续期失败：${identifier}"; [[ -z $__result_var ]] || printf -v "$__result_var" '%s' failed; return 1
   fi
   [[ -r $CERTBOT_CONFIG_DIR/live/${cert_name}/fullchain.pem ]] && after_serial=$(openssl x509 -in "$CERTBOT_CONFIG_DIR/live/${cert_name}/fullchain.pem" -noout -serial 2>/dev/null || true)
   certificate_transaction_snapshot transaction "$cert_target" "$key_target" || return 1
