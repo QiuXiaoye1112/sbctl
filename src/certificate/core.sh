@@ -44,7 +44,7 @@ certificate_server_names() {
 }
 
 prompt_certificate_server_name() {
-  local __var=$1 cert=$2 answer selected name
+  local __var=$1 cert=$2 answer selected name suffix hostname
   local names=()
   while IFS= read -r name; do [[ -n $name ]] && names+=("$name"); done < <(certificate_server_names "$cert")
   if ((${#names[@]} == 0)); then
@@ -58,6 +58,15 @@ prompt_certificate_server_name() {
   else
     choose answer "选择 TLS serverName/SNI" "${names[@]}" || return 1
     selected=${names[$((answer-1))]}
+  fi
+  if [[ $selected == \*.* ]]; then
+    suffix=${selected#*.}
+    while true; do
+      prompt_value selected "TLS serverName/SNI" "www.${suffix}" || return 1
+      hostname=${selected,,}
+      if validate_domain "$hostname" && [[ ${hostname#*.} == "${suffix,,}" ]]; then break; fi
+      warn "请输入证书覆盖的一级子域名（*.${suffix}）。"
+    done
   fi
   printf -v "$__var" '%s' "$selected"
 }

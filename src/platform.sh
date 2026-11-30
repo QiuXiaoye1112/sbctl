@@ -210,6 +210,15 @@ service_start() {
 service_stop() {
   case $(init_system) in systemd) systemctl stop "$SERVICE_NAME";; openrc) rc-service "$SERVICE_NAME" stop;; *) return 1;; esac
 }
+service_hook_command() {
+  local action=$1 quoted_name="'${SERVICE_NAME//\'/\'\\\'\'}'"
+  case $action in start|stop) ;; *) return 1;; esac
+  case $(init_system) in
+    systemd) printf 'systemctl %s %s\n' "$action" "$quoted_name";;
+    openrc) printf 'rc-service %s %s\n' "$quoted_name" "$action";;
+    *) return 1;;
+  esac
+}
 service_restart() {
   case $(init_system) in systemd) systemctl restart "$SERVICE_NAME";; openrc) rc-service "$SERVICE_NAME" restart;; *) return 1;; esac
 }
