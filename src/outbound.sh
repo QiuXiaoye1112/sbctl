@@ -693,10 +693,14 @@ update_domain_template_outbound() {
 # Pure display — only sbctl's strict canonical domain rules are shown.
 list_domain_rules() {
   ensure_dependencies outbound-rule-list; ensure_config
-  local inbound=${1-} context=${2-} row group_inbound="" number=0 match domain outbound group_start display match_label hide_templates=0 owned
+  local inbound=${1-} context=${2-} row group_inbound="" number=0 match domain outbound group_start display match_label hide_templates=0 owned='[]'
   [[ -z $inbound ]] || inbound_exists "$inbound" || die "找不到入站：$inbound"
-  [[ $context == --menu ]] && hide_templates=1
-  owned=$(jq -c '.domainTemplates.managed // []' "$META_FILE")
+  if [[ $context == --menu ]]; then
+    hide_templates=1
+    if [[ -e $META_FILE ]]; then
+      owned=$(jq -ce '(.domainTemplates.managed // []) | arrays' "$META_FILE") || return 1
+    fi
+  fi
   row=$(jq -r --arg inbound "$inbound" --arg hideTemplates "$hide_templates" --argjson owned "$owned" "$(_sbctl_managed_domain_rule_filter)
     def template_owned:
       (. as \$rule | any(\$owned[];

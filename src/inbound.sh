@@ -159,48 +159,47 @@ prompt_inbound_ip() {
 }
 
 build_inbound() {
-  local __json=$1 __host=$2 __public=$3 __hop=${4-} choice type tag listen port client_host="" tls="" reality_public="" name="" password="" uuid="" flow="" obfs_choice="" obfs_password="" up="" down="" selected_hop_range="" transport_json="null" ws_path=""
+  local __json=$1 __host=$2 __public=$3 __hop=${4-} choice type tag listen port
+  local tls="" reality_public="" name="" password="" obfs_choice obfs_password="" up="" down=""
+  local hop_choice=1 selected_hop_range=""
   choose choice "选择入站协议" "AnyTLS" "Hysteria2" "SOCKS5" "HTTP" || return 1
   case $choice in 1) type=anytls;; 2) type=hysteria2;; 3) type=socks;; 4) type=http;; esac
-  ui_section "监听与连接"
-  prompt_tag tag "${type}-$(random_hex 2)" || return 1
-  prompt_inbound_ip listen || return 1
-  client_host=$listen
 
   case $type in
     anytls)
+      ui_section "传输与安全配置"
       choose choice "选择 TLS 安全层" "REALITY" "证书 TLS" || return 1
       if [[ $choice == 1 ]]; then
         build_reality_tls tls reality_public || return 1
       else
         build_certificate_tls tls || return 1
       fi
-      prompt_port port "" "" "$listen" "$type" || return 1
       ;;
     hysteria2)
+      ui_section "传输与安全配置"
       build_certificate_tls tls || return 1
-      local hop_choice
-      choose hop_choice "端口模式" "普通端口" "端口跳跃" || return 1
-      if [[ $hop_choice == 2 ]]; then
-        while true; do
-          prompt_value selected_hop_range "端口跳跃范围" "30000-50000" || return 1
-          validate_hy2_hop_range "$selected_hop_range" && break
-          warn "格式：起始端口-结束端口，起始端口必须小于结束端口。"
-        done
-        if ! hy2_hop_check_conflicts "$selected_hop_range" "$tag" "$listen"; then
-          return 1
-        fi
-        prompt_hy2_internal_port port "$selected_hop_range" "$listen" || return 1
-      else
-        prompt_port port "" "" "$listen" "$type" || return 1
-      fi
-      ;;
-    socks|http)
-      prompt_port port "" "" "$listen" "$type" || return 1
       ;;
   esac
 
-  ui_section "用户与认证"
+  ui_section "监听参数与连接地址"
+  prompt_tag tag "${type}-$(random_hex 2)" || return 1
+  prompt_inbound_ip listen || return 1
+  if [[ $type == hysteria2 ]]; then
+    choose hop_choice "端口模式" "普通端口" "端口跳跃" || return 1
+  fi
+  if [[ $hop_choice == 2 ]]; then
+    while true; do
+      prompt_value selected_hop_range "端口跳跃范围" "30000-50000" || return 1
+      validate_hy2_hop_range "$selected_hop_range" && break
+      warn "格式：起始端口-结束端口，起始端口必须小于结束端口。"
+    done
+    hy2_hop_check_conflicts "$selected_hop_range" "$tag" "$listen" || return 1
+    prompt_hy2_internal_port port "$selected_hop_range" "$listen" || return 1
+  else
+    prompt_port port "" "" "$listen" "$type" || return 1
+  fi
+
+  ui_section "创建初始访问用户"
   case $type in
     anytls)
       prompt_value name "用户名称" "user-$(random_hex 2)" || return 1
@@ -223,7 +222,7 @@ build_inbound() {
       protocol_build_proxy "$__json" "$type" "$tag" "$listen" "$port" "$name" "$password"
       ;;
   esac
-  printf -v "$__host" '%s' "$client_host"
+  printf -v "$__host" '%s' "$listen"
   printf -v "$__public" '%s' "$reality_public"
   [[ -z $__hop ]] || printf -v "$__hop" '%s' "$selected_hop_range"
 }
@@ -253,8 +252,10 @@ add_inbound() {
     if [[ -n $hop_range ]]; then
       info "Hysteria2 端口跳跃已启用：${hop_range} -> UDP $(jq -r '.listen_port' <<<"$inbound")"
     fi
-    heading "入站已创建"
-    show_inbound "$tag"
+    local listener
+    listener=$(uri_host "$(jq -r '.listen' <<<"$inbound")")
+    info "实际监听：${listener}:$(jq -r '.listen_port' <<<"$inbound")"
+    info "入站 ${tag} 已创建。"
     print_share "$tag" "" || true
   else
     rc=$?
@@ -422,15 +423,28 @@ modify_inbound_basic() {
   apply_candidate_with_meta "$tmp" "$meta_tmp" 1 || rc=$?
   rm -f "$tmp"
   [[ -z $meta_tmp ]] || rm -f "$meta_tmp"
+  if ((rc == 0)); then
+    case $mode in
+      address) info "客户端连接地址已更新为 ${listen}。请重新获取分享信息。";;
+      port) info "监听端口已更新为 ${port}。请重新获取分享信息。";;
+      both) info "监听设置已更新。请重新获取分享信息。";;
+    esac
+  fi
   return "$rc"
 }
 
 modify_inbound_certificate() {
   ensure_dependencies inbound-security; require_supported_core; ensure_config
-  local tag=$1 tls tmp rc=0
+  local tag=$1 source=${2-} current_cert="" current_key="" tls tmp rc=0
   inbound_exists "$tag" || die "找不到入站：$tag"
   jq -e --arg tag "$tag" '.inbounds[]|select(.tag==$tag)|.tls.enabled==true and (.tls.reality.enabled!=true)' "$CONFIG_FILE" >/dev/null || { error '该入站未使用证书 TLS。'; return 1; }
-  build_certificate_tls tls || return 1
+  if [[ $source == files ]]; then
+    current_cert=$(jq -r --arg tag "$tag" '.inbounds[]|select(.tag==$tag)|.tls.certificate_path // empty' "$CONFIG_FILE")
+    current_key=$(jq -r --arg tag "$tag" '.inbounds[]|select(.tag==$tag)|.tls.key_path // empty' "$CONFIG_FILE")
+    [[ $current_cert != "${CERT_DIR%/}/"* ]] || current_cert=""
+    [[ $current_key != "${CERT_DIR%/}/"* ]] || current_key=""
+  fi
+  build_certificate_tls tls "" "$source" "$current_cert" "$current_key" || return 1
   tmp=$(temp_file) || return 1
   if ! jq --arg tag "$tag" --argjson tls "$tls" '(.inbounds[]|select(.tag==$tag)|.tls) |= (.certificate_path=$tls.certificate_path | .key_path=$tls.key_path | .server_name=$tls.server_name)' "$CONFIG_FILE" >"$tmp"; then
     rm -f "$tmp"; return 1

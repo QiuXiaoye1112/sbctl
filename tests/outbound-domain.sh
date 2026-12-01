@@ -29,15 +29,29 @@ export PATH SBCTL_TESTING SBCTL_SING_BOX_BIN SBCTL_CONFIG_DIR SBCTL_CONFIG_FILE 
 source ./sbctl.sh
 trap - ERR
 
-# Empty domain routing keeps the inbound warning visible and allows returning.
+# An empty inbound list leaves the warning visible and returns to outbound management.
 (
   empty_config=$(temp_file)
   jq -n '{inbounds:[],outbounds:[{type:"direct",tag:"direct"}],route:{rules:[],final:"direct"}}' >"$empty_config"
   CONFIG_FILE=$empty_config
   ensure_config() { :; }
-  output=$(domain_rule_menu <<<0 2>&1)
+  output=$(inbound_outbound_menu 2>&1)
   grep -Fq '没有可选入站。' <<<"$output"
   rm -f "$empty_config"
+)
+
+# An imported config can have domain rules before sbctl has any metadata.
+(
+  CONFIG_FILE="$CASE/menu-imported.json"
+  META_FILE="$CASE/menu-metadata-not-created.json"
+  jq -n '{
+    inbounds:[{type:"socks",tag:"imported"}],outbounds:[{type:"direct",tag:"direct"}],
+    route:{rules:[{inbound:["imported"],domain:["test.example"],action:"route",outbound:"direct"}],final:"direct"}
+  }' >"$CONFIG_FILE"
+  output=$(domain_rule_detail_menu imported <<<0 2>&1)
+  grep -Fq 'test.example' <<<"$output"
+  grep -Fq '0) 返回入站出站管理' <<<"$output"
+  [[ ! -e $META_FILE && $output != *'无法显示当前域名规则'* ]]
 )
 
 write_default_config

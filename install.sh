@@ -6,6 +6,8 @@ readonly REPO="QiuXiaoye1112/sbctl"
 readonly TARGET="${SBCTL_INSTALL_TARGET:-/usr/local/sbin/sbctl}"
 readonly SYMLINK="${SBCTL_INSTALL_SYMLINK:-/usr/local/bin/sbctl}"
 readonly DIST_URL="${SBCTL_DIST_URL:-https://raw.githubusercontent.com/${REPO}/refs/heads/main/dist/sbctl}"
+readonly CORE="${SBCTL_SING_BOX_BIN:-${SBCTL_SING_BOX_RELEASE_INSTALL_PATH:-/usr/local/bin/sing-box}}"
+readonly CONFIG="${SBCTL_CONFIG_FILE:-${SBCTL_CONFIG_DIR:-/etc/sing-box}/config.json}"
 
 info() { printf '[sbctl] %s\n' "$*"; }
 die() { printf '[sbctl] 错误: %s\n' "$*" >&2; exit 1; }
@@ -31,6 +33,7 @@ candidate=$(bootstrap_tmp_dir) || die "无法创建引导安装临时文件。"
 staged=""
 cleanup() { rm -f "$candidate"; [[ -z $staged ]] || rm -f "$staged"; }
 trap cleanup EXIT
+info "正在下载 sbctl 管理脚本…"
 fetch "$DIST_URL" "$candidate" || die "sbctl 发行版下载失败。"
 grep -Fq '# Built from modular sources by scripts/build.sh.' "$candidate" || die "下载内容不是有效的 sbctl 发行版。"
 bash -n "$candidate" || die "sbctl 发行版语法校验失败。"
@@ -43,7 +46,7 @@ if [[ -e $SYMLINK && ! -L $SYMLINK && ! $SYMLINK -ef $TARGET ]]; then
   die "快捷命令路径已被其他文件占用：$SYMLINK"
 fi
 mode=install
-if [[ $# -eq 0 && -f $TARGET ]]; then mode=update; fi
+if [[ $# -eq 0 && -f $TARGET && -x $CORE && -f $CONFIG ]]; then mode=update; fi
 install -d -m 755 "$(dirname "$TARGET")" "$(dirname "$SYMLINK")"
 staged=$(mktemp "${TARGET}.tmp.XXXXXX")
 install -m 755 "$candidate" "$staged"
@@ -51,9 +54,10 @@ mv -f "$staged" "$TARGET"
 staged=""
 ln -sfn "$TARGET" "$SYMLINK"
 if [[ $mode == update ]]; then
-  info "sbctl 管理脚本已更新。"
+  info "sbctl 管理脚本已更新，sing-box 核心未重启。"
 else
-  info "正在安装/修复 sing-box..."
-  SBCTL_COMMAND_PATH="$TARGET" SBCTL_SYMLINK_PATH="$SYMLINK" "$TARGET" install "${1-}"
-  info "安装完成。运行 sbctl 打开管理菜单。"
+  info "正在安装或修复 sing-box 核心和服务…"
+  SBCTL_COMMAND_PATH="$TARGET" SBCTL_SYMLINK_PATH="$SYMLINK" "$TARGET" install "${1-}" \
+    || die "sing-box 核心安装未完成，请查看上方输出，修正后重新运行安装器。"
 fi
+info "运行 sbctl 打开管理菜单。"

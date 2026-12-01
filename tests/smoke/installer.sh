@@ -9,7 +9,8 @@ trap 'rm -rf "$CASE_DIR"' EXIT
 mkdir -p "$CASE_DIR/bin" "$CASE_DIR/source"
 
 printf '%s\n' '#!/usr/bin/env bash' '# Built from modular sources by scripts/build.sh.' \
-  'printf "%s\n" "$*" >"$SBCTL_INSTALL_TEST_LOG"' >"$CASE_DIR/source/sbctl"
+  'printf "%s\n" "$*" >"$SBCTL_INSTALL_TEST_LOG"' \
+  'exit "${SBCTL_INSTALL_TEST_EXIT:-0}"' >"$CASE_DIR/source/sbctl"
 chmod +x "$CASE_DIR/source/sbctl"
 
 cat >"$CASE_DIR/bin/uname" <<'SH'
@@ -48,7 +49,17 @@ export SBCTL_INSTALL_TARGET="$CASE_DIR/install/sbin/sbctl"
 export SBCTL_INSTALL_SYMLINK="$CASE_DIR/install/bin/sbctl"
 export SBCTL_INSTALL_TEST_SOURCE="$CASE_DIR/source/sbctl"
 export SBCTL_INSTALL_TEST_LOG="$CASE_DIR/install.log"
+export SBCTL_SING_BOX_RELEASE_INSTALL_PATH="$CASE_DIR/core" SBCTL_CONFIG_FILE="$CASE_DIR/config"
+if SBCTL_INSTALL_TEST_EXIT=7 bash ./install.sh >"$CASE_DIR/failed.out" 2>&1; then exit 1; fi
+grep -Fq '核心安装未完成' "$CASE_DIR/failed.out"
+if grep -Fq '运行 sbctl 打开管理菜单' "$CASE_DIR/failed.out"; then exit 1; fi
+printf 'untouched\n' >"$SBCTL_INSTALL_TEST_LOG"
+bash ./install.sh >"$CASE_DIR/retry.out"
+[[ $(<"$SBCTL_INSTALL_TEST_LOG") == 'install ' ]]
+grep -Fq '正在安装或修复 sing-box 核心和服务' "$CASE_DIR/retry.out"
+grep -Fq '运行 sbctl 打开管理菜单' "$CASE_DIR/retry.out"
 printf 'existing core\n' >"$CASE_DIR/core"
+chmod +x "$CASE_DIR/core"
 printf 'existing config\n' >"$CASE_DIR/config"
 printf 'untouched\n' >"$SBCTL_INSTALL_TEST_LOG"
 bash ./install.sh >"$CASE_DIR/update.out"
@@ -76,6 +87,11 @@ printf 'untouched\n' >"$SBCTL_INSTALL_TEST_LOG"
 sh "$CASE_DIR/alpine-install.sh" >"$CASE_DIR/alpine-update.out"
 [[ $(<"$SBCTL_INSTALL_TEST_LOG") == untouched ]]
 grep -Fq '管理脚本已更新' "$CASE_DIR/alpine-update.out"
+grep -Fq '运行 sbctl 打开管理菜单' "$CASE_DIR/alpine-update.out"
+rm "$SBCTL_CONFIG_FILE"
+sh "$CASE_DIR/alpine-install.sh" >"$CASE_DIR/alpine-retry.out"
+[[ $(<"$SBCTL_INSTALL_TEST_LOG") == 'install ' ]]
+grep -Fq '正在安装或修复 sing-box 核心和服务' "$CASE_DIR/alpine-retry.out"
 sh "$CASE_DIR/alpine-install.sh" 1.2.3 >/dev/null
 [[ $(<"$SBCTL_INSTALL_TEST_LOG") == 'install 1.2.3' ]]
 

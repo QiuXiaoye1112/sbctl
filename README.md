@@ -60,7 +60,7 @@ Alpine Linux（以 root 运行）：
 wget -qO- https://raw.githubusercontent.com/QiuXiaoye1112/sbctl/main/alpine/install.sh | sh
 ```
 
-首次运行安装器会安装管理命令和 sing-box 核心。已有 sbctl 时，再次运行不带参数的安装命令会更新管理脚本。需要安装、更新或修复核心时，运行 `sbctl install [版本]`，也可以向安装器传入核心版本。运行 `sbctl` 进入菜单。bootstrap 下载仓库 main 分支的发行文件。
+首次运行安装器会安装管理命令和 sing-box 核心。管理命令、核心和配置都存在时，无参数运行安装器会更新管理脚本。核心或配置缺失时，再次运行安装器会尝试安装或修复。要手动安装、更新或修复核心，可以运行 `sbctl install [版本]`，也可以向安装器传入核心版本。运行 `sbctl` 进入菜单。bootstrap 下载仓库 main 分支的发行文件。
 
 ## 常用命令
 
@@ -227,11 +227,12 @@ SBCTL_CERTBOT_ACCOUNT=ACCOUNT_ID sbctl cert issue example.com you@example.com
 sbctl cert issue example.com you@example.com
 ```
 
-支持三种验证：
+支持以下验证方式：
 
 - **Cloudflare DNS**：自动验证、自动续期，无需开放 80/TCP。
-- **HTTP**：自动续期，需要公网 80/TCP 可达；可识别 nginx、sing-box 和其他 80 端口占用情况。
+- **HTTP 自动验证**：使用 Standalone 或 nginx 插件，支持自动续期，需要公网 80/TCP 可达。
 - **DNS 手动 TXT**：通用 DNS 服务商可用，但不会登记为自动续期。
+- **HTTP Webroot**：填写现有网站根目录的绝对路径，如 `/var/www/html`。现有 HTTP 服务需要通过公网 80 端口为证书域名提供 `/.well-known/acme-challenge/` 文件。签发和续期由现有服务响应，Certbot 会保存该目录供续期使用。
 
 ### Cloudflare DNS
 
@@ -256,7 +257,7 @@ dns_cloudflare_api_key = YOUR_GLOBAL_API_KEY
 
 ### 公网 IP 证书
 
-公网 IP 使用 Certbot `5.4+` short-lived profile + HTTP 验证，需要 80/TCP 可达。
+公网 IP 使用 Certbot `5.4+` 的 `shortlived` profile，可选 HTTP Standalone 或 HTTP Webroot。使用 Webroot 时，通过该 IP 直接访问的站点也需要提供 `/.well-known/acme-challenge/` 文件。
 
 ### Certbot 默认路径
 

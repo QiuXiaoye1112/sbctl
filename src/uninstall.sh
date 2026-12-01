@@ -237,7 +237,6 @@ _scan_sbctl_residuals() {
 }
 
 _sbctl_remove_all() {
-  heading "删除"
   cat <<'EOF_ERASE'
 
 ⚠ 即将永久删除 sbctl 管理的全部数据：
@@ -253,10 +252,11 @@ _sbctl_remove_all() {
 EOF_ERASE
   printf '输入 DELETE 确认：'
   local answer failures=0 residual=0
-  read -r answer || { echo; return 0; }
-  [[ $answer == DELETE ]] || { info "已取消彻底删除。"; return 0; }
+  read -r answer || { cancel_input; return 0; }
+  [[ $answer == DELETE ]] || { info "已取消卸载。"; return 0; }
   uninstall_confirmed=1
   echo
+  ensure_dependencies uninstall
   _uninstall_snapshot_metadata
   cleanup_step "停止并删除流量统计" traffic_remove_all || ((failures+=1))
   cleanup_step "停止自动续期" _remove_renewal_jobs || ((failures+=1))
@@ -283,7 +283,7 @@ EOF_ERASE
 }
 
 uninstall_sing_box() {
-  ensure_dependencies uninstall
+  require_root uninstall
   local uninstall_confirmed=0
   _sbctl_remove_all || return $?
   # Clean up Hysteria2 port hopping rules if sing-box was removed

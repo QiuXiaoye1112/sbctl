@@ -218,7 +218,7 @@ run_generated_case() {
   '
 }
 
-run_generated_case anytls $'1\n\n1\n1\n\n\n24443\n\n\n' \
+run_generated_case anytls $'1\n1\n\n\n\n1\n24443\n\n\n' \
   '.inbounds[0].type=="anytls" and .inbounds[0].tls.reality.enabled==true' \
   '"type": "anytls"'
 

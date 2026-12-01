@@ -31,4 +31,20 @@ if prompt_certificate_server_name sni ignored </dev/null >"$TMP/output" 2>&1; th
   printf 'expected certificate selection cancellation\n' >&2; exit 1
 fi
 [[ $sni == unchanged ]]
+
+test_action() {
+  local entered
+  prompt_value entered "输入测试值" || return 1
+  printf '%s\n' "$entered" >"$TMP/saved"
+}
+output=$(run_menu_action test_action </dev/null 2>&1)
+[[ ! -e $TMP/saved && $output != *'操作未完成'* && -z $(trap -p ERR) ]]
+output=$(run_menu_action bash -c 'exit 7' 2>&1)
+[[ $output == *'操作未完成'* ]]
+chosen=''
+choose chosen "选择" a b c d e f g h <<'INPUT' >/dev/null 2>"$TMP/output"
+111111111111111111111
+08
+INPUT
+[[ $chosen == 8 && $(<"$TMP/output") != *'value too great for base'* ]]
 printf 'input cancellation checks passed.\n'

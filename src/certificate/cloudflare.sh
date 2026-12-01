@@ -62,10 +62,10 @@ prompt_cloudflare_api_key() {
   while [[ -z $key ]]; do
     if [[ -t 0 ]]; then
       printf 'Cloudflare Global API Key: '
-      read -r -s key || { printf '\n'; return 1; }
+      read -r -s key || { cancel_input; return 1; }
       printf '\n'
     else
-      read -r key || return 1
+      read -r key || { cancel_input; return 1; }
     fi
     [[ -n $key ]] || warn "API Key 不能为空。"
   done
@@ -125,7 +125,7 @@ cloudflare_credentials_menu() {
     ui_option 1 "设置 / 替换凭据"
     ui_option 2 "删除凭据"
     ui_footer "返回 TLS 证书"
-    read -r -p "  请选择: " choice || { echo; return; }
+    read -r -p "  请选择: " choice || { cancel_input; return 0; }
     case $choice in
       1) run_menu_action save_cloudflare_credentials; pause;;
       2) run_menu_action delete_cloudflare_credentials; pause;;

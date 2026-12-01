@@ -63,11 +63,16 @@ pause() {
   read -r -p "  按回车键返回菜单..." _ || true
 }
 
+cancel_input() {
+  SBCTL_INPUT_CANCELLED=1
+  printf '\n'
+}
+
 confirm() {
   local prompt=${1:-"确定继续吗？"} default=${2:-N} answer suffix
   [[ $default == Y ]] && suffix='[Y/n]' || suffix='[y/N]'
   if [[ ! -t 0 ]]; then [[ $default == Y ]]; return; fi
-  read -r -p "${prompt} ${suffix} " answer || { echo; return 1; }
+  read -r -p "${prompt} ${suffix} " answer || { cancel_input; return 1; }
   answer=${answer:-$default}
   [[ $answer =~ ^[Yy]$ ]]
 }
@@ -77,10 +82,10 @@ prompt_value() {
   printf -v "$__var" '%s' ''
   while true; do
     if [[ -n $default ]]; then
-      read -r -p "${prompt} [${default}]: " __input || return 1
+      read -r -p "${prompt} [${default}]: " __input || { cancel_input; return 1; }
       __input=${__input:-$default}
     else
-      read -r -p "${prompt}: " __input || return 1
+      read -r -p "${prompt}: " __input || { cancel_input; return 1; }
     fi
     [[ -n $__input ]] || { warn "此项不能为空。"; continue; }
     printf -v "$__var" '%s' "$__input"
@@ -91,7 +96,7 @@ prompt_value() {
 prompt_optional() {
   local __var=$1 prompt=$2 __input=""
   printf -v "$__var" '%s' ''
-  read -r -p "${prompt}: " __input || return 1
+  read -r -p "${prompt}: " __input || { cancel_input; return 1; }
   printf -v "$__var" '%s' "$__input"
 }
 
@@ -109,31 +114,37 @@ prompt_secret() {
   local __var=$1 prompt=$2 generated=${3-} __input=""
   printf -v "$__var" '%s' ''
   if [[ -n $generated ]]; then
-    read -r -p "${prompt}（留空自动生成）: " __input || return 1
+    read -r -p "${prompt}（留空自动生成）: " __input || { cancel_input; return 1; }
     __input=${__input:-$generated}
   else
-    while [[ -z $__input ]]; do read -r -p "${prompt}: " __input || return 1; done
+    while [[ -z $__input ]]; do
+      read -r -p "${prompt}: " __input || { cancel_input; return 1; }
+    done
   fi
   printf -v "$__var" '%s' "$__input"
 }
 
 choose() {
   local __var=$1 prompt=$2; shift 2
-  local options=("$@") __choice="" i
+  local options=("$@") __choice="" i __index __count=$#
   printf -v "$__var" '%s' ''
   ui_section "$prompt"
   for ((i=0;i<${#options[@]};i++)); do ui_option "$((i+1))" "${options[$i]}"; done
   while true; do
-    read -r -p "  请选择 [1-${#options[@]}]: " __choice || { echo; return 1; }
-    if [[ $__choice =~ ^[0-9]+$ ]] && ((__choice>=1 && __choice<=${#options[@]})); then
-      printf -v "$__var" '%s' "$__choice"; return 0
+    read -r -p "  请选择 [1-${__count}]: " __choice || { cancel_input; return 1; }
+    if [[ $__choice =~ ^0*([1-9][0-9]*)$ ]]; then
+      __index=${BASH_REMATCH[1]}
+      if ((${#__index} <= ${#__count} && __index <= __count)); then
+        printf -v "$__var" '%s' "$__index"; return 0
+      fi
     fi
     warn "无效选项。"
   done
 }
 
 run_menu_action() {
-  local status diagnostic_file=""
+  local status diagnostic_file="" previous_err_trap
+  previous_err_trap=$(trap -p ERR)
   diagnostic_file=$(mktemp "${TMPDIR:-/tmp}/sbctl-action.XXXXXX" 2>/dev/null) || true
   # ERR traps still fire when `errexit` is disabled. Temporarily remove the
   # outer session trap so a failed action can be captured instead of exiting
@@ -142,14 +153,14 @@ run_menu_action() {
   set +e
   (
     set -Eeuo pipefail
+    SBCTL_INPUT_CANCELLED=0
     [[ -z $diagnostic_file ]] || export SBCTL_ACTION_DIAGNOSTIC_FILE="$diagnostic_file"
-    trap - ERR
-    trap cleanup_action_on_exit EXIT
+    trap 'status=$?; cleanup_action_on_exit; if [[ $SBCTL_INPUT_CANCELLED == 1 ]]; then exit 0; fi; exit "$status"' EXIT
     "$@"
   )
   status=$?
   set -e
-  trap on_error ERR
+  if [[ -n $previous_err_trap ]]; then eval "$previous_err_trap"; fi
   if ((status != 0)) && { [[ -z $diagnostic_file ]] || [[ ! -s $diagnostic_file ]]; }; then
     warn "操作未完成，脚本仍在运行。"
   fi

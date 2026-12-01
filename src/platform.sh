@@ -314,7 +314,10 @@ ensure_dependencies() {
   require_root "$@"
   local missing=() c
   for c in curl jq openssl tar gzip; do command_exists "$c" || missing+=("$c"); done
-  ((${#missing[@]} == 0)) || install_packages "${missing[@]}"
+  if ((${#missing[@]} > 0)); then
+    info "正在安装依赖：${missing[*]}"
+    install_packages "${missing[@]}"
+  fi
 }
 
 # Compare socket addresses independently of their textual IPv6 representation.

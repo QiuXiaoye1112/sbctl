@@ -5,7 +5,7 @@
 validate_email_address() { [[ ${1:-} == *@*.* && ${1:-} != *" "* ]]; }
 validate_certificate_identifier() { [[ ${1:-} =~ ^[A-Za-z0-9_.-]+$ ]]; }
 
-certbot_supports_ip() { [[ -x $CERTBOT_BIN ]] && "$CERTBOT_BIN" --help all 2>/dev/null | grep -q -- '--ip-address'; }
+certbot_supports_ip() { [[ -x $CERTBOT_BIN ]] && "$CERTBOT_BIN" --help all 2>/dev/null | grep -F -- '--ip-address' >/dev/null; }
 
 certbot_nginx_available() {
   [[ -x $CERTBOT_VENV/bin/python ]] && "$CERTBOT_VENV/bin/python" -c 'import certbot_nginx' >/dev/null 2>&1
@@ -281,9 +281,21 @@ _issue_domain_http() {
       [[ $force == 1 ]] && nginx_args+=(--force-renewal)
       certbot_issue_cmd "$domain" "${nginx_args[@]}"
       ;;
-    apache) warn "80 端口被 Apache 占用；请改用 DNS 手动验证。"; return 1;;
-    *) warn "80 端口被其他程序占用或无法识别；请改用 DNS 手动验证。"; return 1;;
+    *) warn "HTTP 自动验证无法使用 80 端口，请选择 HTTP Webroot 或 DNS 验证。"; return 1;;
   esac
+}
+
+_issue_http_webroot() {
+  local subject=$1 cert_name=$2 email=$3 force=$4 webroot=$5 mode=$6
+  local args=(certonly --webroot --webroot-path "$webroot" --non-interactive --agree-tos \
+    --preferred-challenges http --cert-name "$cert_name" -m "$email")
+  if [[ $mode == ip ]]; then
+    args+=(--preferred-profile shortlived --ip-address "$subject")
+  else
+    args+=(-d "$subject")
+  fi
+  [[ $force == 0 ]] || args+=(--force-renewal)
+  certbot_issue_cmd "$cert_name" "${args[@]}"
 }
 
 _issue_domain_manual_dns() {
@@ -310,7 +322,7 @@ _issue_ip_certificate() {
       fi
       ((was_active)) && { service_start; CERT_STOPPED_SERVICE=0; }
       ;;
-    *) warn "公网 IP 证书必须使用 80 端口 HTTP 验证，但端口 80 当前不可用。"; return 1;;
+    *) warn "HTTP Standalone 无法使用 80 端口。若现有 HTTP 服务可提供验证文件，请选择 HTTP Webroot。"; return 1;;
   esac
 }
 
@@ -327,8 +339,7 @@ _issue_domain_cloudflare() {
 # ---- canonical issue_certificate (includes Cloudflare DNS path) ----
 issue_certificate() {
   ensure_dependencies cert-issue
-  ensure_certbot_environment
-  local subject=${1-} email=${2-} mode=domain verify_method="" identifier cert_name validation auto_renew=false force=0 changed=0
+  local subject=${1-} email=${2-} mode=domain verify_method="" webroot="" identifier cert_name validation auto_renew=false force=0 changed=0
   if [[ -z $subject ]]; then
     local default_subject=""
     default_subject=$(detect_public_ipv4 || true); [[ -n $default_subject ]] || default_subject=$(detect_public_ipv6 || true)
@@ -345,17 +356,35 @@ issue_certificate() {
   if [[ $mode == domain ]]; then
     choose verify_method "选择验证方式" \
       "Cloudflare DNS（自动验证/自动续期）" \
-      "HTTP（自动续期，需要 80 端口）" \
-      "DNS（手动添加 TXT，不自动续期）" || return 1
+      "HTTP 自动验证（Standalone / nginx）" \
+      "DNS（手动添加 TXT，不自动续期）" \
+      "HTTP Webroot（使用现有网站，自动续期）" || return 1
     case $verify_method in
       1) verify_method=dns-cloudflare;;
       2) verify_method=http;;
       3) verify_method=dns-manual;;
+      4) verify_method=http-webroot;;
     esac
-    if [[ $verify_method == dns-cloudflare ]] && ! load_cloudflare_credentials; then
-      info "首次使用 Cloudflare DNS 自动验证，需要配置 Cloudflare 邮箱和 Global API Key。"
-      save_cloudflare_credentials || return 1
+  else
+    info "公网 IP 证书使用 HTTP 验证，需要开放 TCP 80 端口。"
+    if ! choose verify_method "选择验证方式" \
+      "HTTP Standalone（需要 Certbot 监听 80 端口）" \
+      "HTTP Webroot（使用现有网站，自动续期）"; then
+      # Keep the existing CLI behavior when invoked with an IP, email, and closed stdin.
+      [[ ! -t 0 && -n ${1-} && -n ${2-} ]] || return 1
+      SBCTL_INPUT_CANCELLED=0
+      verify_method=1
     fi
+    if [[ $verify_method == 2 ]]; then verify_method=http-webroot; else verify_method=http; fi
+  fi
+
+  if [[ $verify_method == http-webroot ]]; then
+    info "现有 HTTP 服务需通过公网 80 端口为 ${subject} 提供 /.well-known/acme-challenge/ 下的文件。"
+    while true; do
+      prompt_value webroot "网站根目录（绝对路径）" || return 1
+      [[ $webroot == /* && -d $webroot ]] && break
+      warn "请输入已存在的网站根目录的绝对路径。"
+    done
   fi
 
   while [[ -z $email ]]; do
@@ -372,8 +401,21 @@ issue_certificate() {
     force=1
   fi
 
+  if [[ $verify_method == dns-cloudflare ]] && ! load_cloudflare_credentials; then
+    info "首次使用 Cloudflare DNS 自动验证，需要配置 Cloudflare 邮箱和 Global API Key。"
+    save_cloudflare_credentials || return 1
+  fi
+  ensure_certbot_environment || return 1
+
   local diagnostic_seq
-  if [[ $mode == ip ]]; then
+  if [[ $verify_method == http-webroot ]]; then
+    validation=http-webroot; auto_renew=true
+    diagnostic_seq=${SBCTL_DIAGNOSTIC_SEQ:-0}
+    if ! _issue_http_webroot "$subject" "$cert_name" "$email" "$force" "$webroot" "$mode"; then
+      warn_if_no_diagnostic "$diagnostic_seq" "Webroot 证书签发失败，请检查公网 80 端口和验证文件路径。"
+      return 1
+    fi
+  elif [[ $mode == ip ]]; then
     validation=http-standalone; auto_renew=true
     diagnostic_seq=${SBCTL_DIAGNOSTIC_SEQ:-0}
     if ! _issue_ip_certificate "$subject" "$email" "$force"; then
@@ -599,7 +641,8 @@ renew_one_certificate() {
           ;;
       esac
       ;;
-    nginx) :;;
+    # Certbot saves the Webroot directory in the renewal configuration.
+    http-webroot|nginx) :;;
     *) warn "${identifier}: 未知验证方式 ${validation}。"; [[ -z $__result_var ]] || printf -v "$__result_var" '%s' failed; return 1;;
   esac
   if [[ ! -x $CERTBOT_BIN ]]; then

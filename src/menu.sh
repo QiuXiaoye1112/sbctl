@@ -26,7 +26,7 @@ manage_inbound_menu() {
           ui_option 4 "查看 JSON"
         fi
         ui_footer "返回入站列表"
-        read -r -p "  请选择: " choice || { echo; return; }
+        read -r -p "  请选择: " choice || { cancel_input; return 0; }
         case $choice in
           1) run_menu_action print_share "$tag"; pause;;
           2) client_menu "$tag";;
@@ -46,7 +46,7 @@ manage_inbound_menu() {
           ui_option 3 "修改入站信息"
           ui_option 4 "查看 JSON"
           ui_footer "返回入站列表"
-          read -r -p "  请选择: " choice || { echo; return; }
+          read -r -p "  请选择: " choice || { cancel_input; return 0; }
           case $choice in
             1) run_menu_action print_share "$tag"; pause;;
             2) client_menu "$tag";;
@@ -59,7 +59,7 @@ manage_inbound_menu() {
           ui_option 2 "修改入站信息"
           ui_option 3 "查看 JSON"
           ui_footer "返回入站列表"
-          read -r -p "  请选择: " choice || { echo; return; }
+          read -r -p "  请选择: " choice || { cancel_input; return 0; }
           case $choice in
             1) run_menu_action print_share "$tag"; pause;;
             2) modify_inbound_menu tag;;
@@ -78,16 +78,18 @@ inbound_certificate_menu() {
   while inbound_exists "$tag" && jq -e --arg tag "$tag" '.inbounds[]|select(.tag==$tag)|.tls.enabled==true and (.tls.reality.enabled!=true)' "$CONFIG_FILE" >/dev/null; do
     row=$(jq -r --arg tag "$tag" '.inbounds[]|select(.tag==$tag)|[.tls.certificate_path // "未设置",.tls.key_path // "未设置",.tls.server_name // "未设置"]|@tsv' "$CONFIG_FILE")
     IFS=$'\t' read -r cert key sni <<<"$row"
-    ui_page "证书管理 · ${tag}" "主菜单 › 入站管理"
+    ui_page "证书管理 · ${tag}" "主菜单 › 入站管理 › ${tag}"
     ui_field "证书文件" "$cert"
     ui_field "私钥文件" "$key"
     ui_field "SNI" "$sni"
     ui_section "证书操作"
-    ui_option 1 "更换证书"
+    ui_option 1 "更换托管证书"
+    ui_option 2 "使用证书文件"
     ui_footer "返回入站"
-    read -r -p '  请选择: ' choice || { echo; return; }
+    read -r -p '  请选择: ' choice || { cancel_input; return 0; }
     case $choice in
-      1) run_menu_action modify_inbound_certificate "$tag"; pause;;
+      1) run_menu_action modify_inbound_certificate "$tag" managed; pause;;
+      2) run_menu_action modify_inbound_certificate "$tag" files; pause;;
       0) return;; *) warn '无效选项。'; pause;;
     esac
   done
@@ -101,22 +103,25 @@ modify_inbound_menu() {
       .inbounds[] | select(.tag==$tag) | [.type, (.up_mbps // 0), (.down_mbps // 0)] | @tsv
     ' "$CONFIG_FILE")
     IFS=$'\t' read -r type up down <<<"$row"
-    ui_page "修改入站信息 · ${current_tag}" "主菜单 › 入站管理"
+    ui_page "修改入站信息 · ${current_tag}" "主菜单 › 入站管理 › ${current_tag}"
     if [[ $type == hysteria2 ]]; then
       ui_field "上行 / 下行" "$(hy2_bandwidth_display "$up") / $(hy2_bandwidth_display "$down")"
     fi
     ui_section "基础设置"
     ui_option 1 "修改入站名称"
     ui_option 2 "修改客户端连接地址"
-    ui_option 6 "修改监听端口"
-    ui_section "安全与传输"
-    ui_option 3 "修改安全方式 / 证书"
+    ui_option 4 "修改监听端口"
+    if protocol_capability "$type" tls; then
+      ui_section "安全"
+      ui_option 3 "修改安全方式 / 证书"
+    fi
     if [[ $type == hysteria2 ]]; then
-      ui_option 4 "端口跳跃"
-      ui_option 5 "修改上下行限速"
+      ui_section "Hysteria2"
+      ui_option 5 "端口跳跃"
+      ui_option 6 "修改上下行限速"
     fi
     ui_footer "返回入站"
-    read -r -p "  请选择: " choice || { echo; return; }
+    read -r -p "  请选择: " choice || { cancel_input; return 0; }
     case $choice in
       1) prompt_value new_tag "新入站名称" "$current_tag" || continue
          if [[ $new_tag == "$current_tag" ]]; then info "名称未更改。"
@@ -126,10 +131,13 @@ modify_inbound_menu() {
          fi
          pause;;
       2) run_menu_action modify_inbound_basic "$current_tag" address; pause;;
-      6) run_menu_action modify_inbound_basic "$current_tag" port; pause;;
-      3) run_menu_action modify_inbound_security "$current_tag"; pause;;
-      4) case $type in hysteria2) run_menu_action hy2_hop_configure "$current_tag";; *) warn "无效选项。";; esac; pause;;
-      5) case $type in hysteria2) run_menu_action hy2_modify_bandwidth "$current_tag";; *) warn "无效选项。";; esac; pause;;
+      3)
+        if protocol_capability "$type" tls; then run_menu_action modify_inbound_security "$current_tag"
+        else warn "无效选项。"; fi
+        pause;;
+      4) run_menu_action modify_inbound_basic "$current_tag" port; pause;;
+      5) case $type in hysteria2) run_menu_action hy2_hop_configure "$current_tag";; *) warn "无效选项。";; esac; pause;;
+      6) case $type in hysteria2) run_menu_action hy2_modify_bandwidth "$current_tag";; *) warn "无效选项。";; esac; pause;;
       0) return;;
       *) warn "无效选项。"; pause;;
     esac
@@ -150,10 +158,10 @@ inbound_menu() {
     ui_option 3 "全部分享信息"
     ui_option 4 "删除入站"
     ui_footer "返回主菜单"
-    read -r -p "  请选择: " choice || { echo; return; }
+    read -r -p "  请选择: " choice || { cancel_input; return 0; }
     case $choice in
-      1) ui_page "新增入站" "主菜单 › 入站管理"; run_menu_action add_inbound; pause;;
-      2) select_inbound tag && manage_inbound_menu "$tag";;
+      1) run_menu_action add_inbound; pause;;
+      2) if select_inbound tag; then manage_inbound_menu "$tag"; else pause; fi;;
       3) run_menu_action print_all_share; pause;;
       4) run_menu_action delete_inbound; pause;;
       0) return;; *) warn "无效选项。"; pause;;
@@ -165,7 +173,7 @@ client_menu() {
   ensure_config  # once at entry
   local tag=$1 choice
   while inbound_exists "$tag"; do
-    ui_page "用户管理 · ${tag}" "主菜单 › 入站管理"
+    ui_page "用户管理 · ${tag}" "主菜单 › 入站管理 › ${tag}"
     list_clients "$tag" --menu
     ui_section "用户操作"
     ui_option 1 "添加用户"
@@ -173,7 +181,7 @@ client_menu() {
     ui_option 3 "更换密码"
     ui_option 4 "删除用户"
     ui_footer "返回入站"
-    read -r -p "  请选择: " choice || { echo; return; }
+    read -r -p "  请选择: " choice || { cancel_input; return 0; }
     case $choice in
       1) run_menu_action add_client "$tag"; pause;;
       2) run_menu_action rename_client "$tag"; pause;;
@@ -187,7 +195,7 @@ client_menu() {
 domain_rule_detail_menu() {
   local tag=$1 choice template outbound has_binding=0
   while inbound_exists "$tag"; do
-    ui_page "域名分流 · ${tag}" "主菜单 › 出站管理 › 域名分流"
+    ui_page "域名分流 · ${tag}" "主菜单 › 出站管理 › ${tag}"
     ui_section "已应用模板"
     has_binding=0
     while IFS=$'\t' read -r template outbound; do
@@ -197,17 +205,17 @@ domain_rule_detail_menu() {
     done < <(list_inbound_template_bindings "$tag")
     ((has_binding)) || printf '  无\n'
     printf '\n'
-    list_domain_rules "$tag" --menu
+    ( list_domain_rules "$tag" --menu ) || warn "无法显示当前域名规则。"
     ui_section "分流操作"
     ui_option 1 "管理模板"
     ui_option 2 "添加规则"
     ui_option 3 "删除规则"
-    ui_footer "返回入站列表"
-    read -r -p '  请选择: ' choice || return
+    ui_footer "返回入站出站管理"
+    read -r -p '  请选择: ' choice || { cancel_input; return 0; }
     case $choice in
       1) inbound_template_manage_menu "$tag";;
-      2) if run_menu_action add_domain_rule "$tag" "" "" "" --prompt; then pause; fi;;
-      3) if run_menu_action delete_domain_rule "$tag" "" "" --direct-only; then pause; fi;;
+      2) run_menu_action add_domain_rule "$tag" "" "" "" --prompt; pause;;
+      3) run_menu_action delete_domain_rule "$tag" "" "" --direct-only; pause;;
       0) return;; *) warn "无效选项。"; pause;;
     esac
   done
@@ -229,37 +237,32 @@ domain_rule_inbound_count() {
     [.route.rules[]? | select(sbctl_managed_domain_rule and .inbound==[\$tag])] | length" "$CONFIG_FILE"
 }
 
-domain_rule_menu() {
-  ensure_config
-  local choice tag number
-  local -a tags=()
-  while true; do
-    ui_page "域名分流" "主菜单 › 出站管理"
-    ui_section "选择入站"
-    tags=()
-    while IFS= read -r tag; do [[ -n $tag ]] && tags+=("$tag"); done < <(jq -r '.inbounds[].tag // empty' "$CONFIG_FILE")
-    if ((${#tags[@]} == 0)); then
-      info '没有可选入站。'
-    fi
-    for ((number=0; number<${#tags[@]}; number++)); do
-      tag=${tags[$number]}
-      ui_option "$((number+1))" "$tag"
-      printf '       模板 %s · 域名规则 %s 条\n' "$(domain_rule_inbound_templates "$tag")" "$(domain_rule_inbound_count "$tag")"
-    done
-    ui_section "模板"
-    ui_option "$(( ${#tags[@]} + 1 ))" "管理模板"
+inbound_outbound_detail_menu() {
+  local tag=$1 choice outbound
+  while inbound_exists "$tag"; do
+    ui_page "出站管理 · ${tag}" "主菜单 › 出站管理"
+    ui_section "入站公共策略"
+    outbound=$(current_outbound_for_inbound "$tag")
+    ui_field "默认出站" "$(_outbound_display_name "$outbound")"
+    ui_field "域名规则" "$(domain_rule_inbound_count "$tag") 条"
+    ui_field "模板" "$(domain_rule_inbound_templates "$tag")"
+    ui_section "出站策略操作"
+    ui_option 1 "设置默认出站"
+    ui_option 2 "公共域名分流"
     ui_footer "返回出站管理"
-    read -r -p '  请选择: ' choice || return
+    read -r -p '  请选择: ' choice || { cancel_input; return 0; }
     case $choice in
+      1) run_menu_action assign_outbound "$tag"; pause;;
+      2) domain_rule_detail_menu "$tag";;
       0) return;;
-      ''|*[!0-9]*) warn '无效选项。'; pause;;
-      *)
-        if ((choice == ${#tags[@]} + 1)); then template_library_menu
-        elif ((choice >= 1 && choice <= ${#tags[@]})); then domain_rule_detail_menu "${tags[$((choice-1))]}"
-        else warn '无效选项。'; pause; fi
-        ;;
+      *) warn "无效选项。"; pause;;
     esac
   done
+}
+
+inbound_outbound_menu() {
+  local tag
+  if select_inbound tag; then inbound_outbound_detail_menu "$tag"; else pause; fi
 }
 
 select_inbound_template() {
@@ -276,7 +279,7 @@ select_inbound_template() {
 inbound_template_manage_menu() {
   local inbound=$1 choice name outbound
   while inbound_exists "$inbound"; do
-    ui_page "入站模板 · ${inbound}" "主菜单 › 出站管理 › 域名分流"
+    ui_page "入站模板 · ${inbound}" "主菜单 › 出站管理 › ${inbound} › 公共域名分流"
     ui_section "已应用模板"
     while IFS=$'\t' read -r name outbound; do [[ -n $name ]] && printf '  %s → %s\n' "$name" "$outbound"; done \
       < <(list_inbound_template_bindings "$inbound")
@@ -285,17 +288,16 @@ inbound_template_manage_menu() {
     ui_option 2 "移除模板"
     ui_option 3 "修改出站"
     ui_footer "返回域名分流"
-    read -r -p '  请选择: ' choice || return
+    read -r -p '  请选择: ' choice || { cancel_input; return 0; }
     case $choice in
-      1) if apply_domain_template_menu "$inbound"; then pause; fi;;
+      1) run_menu_action apply_domain_template_menu "$inbound"; pause;;
       2)
-        select_inbound_template "$inbound" name || continue
+        select_inbound_template "$inbound" name || { pause; continue; }
         confirm "从入站 ${inbound} 移除模板 ${name}？" N || continue
         run_menu_action remove_domain_template "$inbound" "$name"; pause;;
       3)
-        select_inbound_template "$inbound" name || continue
-        select_outbound outbound 1 || continue
-        run_menu_action update_domain_template_outbound "$inbound" "$name" "$outbound"; pause;;
+        select_inbound_template "$inbound" name || { pause; continue; }
+        run_menu_action change_inbound_template_outbound "$inbound" "$name"; pause;;
       0) return;; *) warn '无效选项。'; pause;;
     esac
   done
@@ -322,7 +324,7 @@ delete_domain_template_domains_menu() {
   ui_section "$type_label"
   for ((idx=0; idx<${#domains[@]}; idx++)); do ui_option "$((idx+1))" "${domains[$idx]}"; done
   while true; do
-    read -r -p '请选择要删除的域名（支持 1,3,2）: ' selection || return 1
+    read -r -p '请选择要删除的域名（支持 1,3,2）: ' selection || { cancel_input; return 1; }
     selection=$(printf '%s' "$selection" | tr -d '[:space:]'); selected=()
     [[ -n $selection ]] || return 1
     IFS=',' read -r -a tokens <<<"$selection"; valid=1
@@ -342,13 +344,13 @@ delete_domain_template_domains_menu() {
   confirm "确认从模板 ${name} 删除这些域名？" N || return 1
   joined=''
   for idx in "${selected[@]}"; do [[ -n $joined ]] && joined+=','; joined+="${domains[$((idx-1))]}"; done
-  run_menu_action delete_domain_template_domains "$name" "$match" "$joined"
+  delete_domain_template_domains "$name" "$match" "$joined"
 }
 
 template_manage_menu() {
   local name=$1 choice type domains match
   while domain_template_exists "$name"; do
-    ui_page "模板 · ${name}" "主菜单 › 出站管理 › 模板库"
+    ui_page "模板 · ${name}" "主菜单 › 出站管理 › 域名模板库"
     ui_section "精确域名"
     jq -r --arg name "$name" '.domainTemplates.templates[]? | select(.name==$name) | .exact[]? // empty | "  "+.' "$META_FILE"
     ui_section "子域名"
@@ -356,8 +358,8 @@ template_manage_menu() {
     ui_section "域名操作"
     ui_option 1 "添加域名"
     ui_option 2 "删除域名"
-    ui_footer "返回模板库"
-    read -r -p '  请选择: ' choice || return
+    ui_footer "返回域名模板库"
+    read -r -p '  请选择: ' choice || { cancel_input; return 0; }
     case $choice in
       1)
         choose type "域名类型" "精确域名" "域名及所有子域名" || continue
@@ -367,35 +369,34 @@ template_manage_menu() {
       2)
         choose type "域名类型" "精确域名" "域名及所有子域名" || continue
         [[ $type == 1 ]] && match=exact || match=suffix
-        if delete_domain_template_domains_menu "$name" "$match"; then pause; fi;;
+        run_menu_action delete_domain_template_domains_menu "$name" "$match"; pause;;
       0) return;; *) warn '无效选项。'; pause;;
     esac
   done
 }
 
 template_library_menu() {
-  local choice name exact suffix number
-  local -a names=()
+  local choice name exact suffix found
   while true; do
-    ui_page "模板库" "主菜单 › 出站管理 › 域名分流"
-    names=(); number=0
+    ui_page "域名模板库" "主菜单 › 出站管理"
+    ui_section "现有模板"
+    found=0
     while IFS=$'\t' read -r name exact suffix; do
       [[ -n $name ]] || continue
-      names+=("$name"); ((number+=1))
-      ui_option "$number" "$name"
-      printf '       精确域名 %s 个 · 子域名 %s 个\n' "$exact" "$suffix"
+      found=1
+      printf '  %s · 精确域名 %s 个 · 子域名 %s 个\n' "$name" "$exact" "$suffix"
     done < <(list_domain_templates)
-    if ((number == 0)); then printf '  暂无模板。\n'; fi
+    ((found)) || printf '  暂无模板。\n'
     ui_section "模板操作"
-    ui_option "$((number+1))" "新建模板"
-    ui_footer "返回域名分流"
-    read -r -p '  请选择: ' choice || return
+    ui_option 1 "新建模板"
+    ui_option 2 "管理模板"
+    ui_footer "返回出站管理"
+    read -r -p '  请选择: ' choice || { cancel_input; return 0; }
     case $choice in
-      0) return;; ''|*[!0-9]*) warn '无效选项。'; pause;;
-      *)
-        if ((choice == ${#names[@]} + 1)); then run_menu_action create_domain_template; pause
-        elif ((choice >= 1 && choice <= ${#names[@]})); then template_manage_menu "${names[$((choice-1))]}"
-        else warn '无效选项。'; pause; fi;;
+      1) run_menu_action create_domain_template; pause;;
+      2) if select_domain_template name; then template_manage_menu "$name"; else pause; fi;;
+      0) return;;
+      *) warn "无效选项。"; pause;;
     esac
   done
 }
@@ -404,7 +405,13 @@ apply_domain_template_menu() {
   local inbound=$1 name outbound
   select_domain_template name || return 1
   select_outbound outbound 1 || return 1
-  run_menu_action apply_domain_template "$inbound" "$name" "$outbound"
+  apply_domain_template "$inbound" "$name" "$outbound"
+}
+
+change_inbound_template_outbound() {
+  local inbound=$1 name=$2 outbound
+  select_outbound outbound 1 || return 1
+  update_domain_template_outbound "$inbound" "$name" "$outbound"
 }
 
 outbound_menu() {
@@ -414,17 +421,17 @@ outbound_menu() {
     ui_page "出站管理" "主菜单"
     list_outbound_overview --menu
     ui_section "路由"
-    ui_option 1 "设置入站默认出站"
-    ui_option 2 "域名分流"
+    ui_option 1 "设置入站出站"
+    ui_option 2 "域名模板库"
     ui_section "代理出站"
     ui_option 3 "添加 SOCKS5 / HTTP 出站"
     ui_option 4 "查看出站详情"
     ui_option 5 "删除出站"
     ui_footer "返回主菜单"
-    read -r -p "  请选择: " choice || { echo; return; }
+    read -r -p "  请选择: " choice || { cancel_input; return 0; }
     case $choice in
-      1) run_menu_action assign_outbound; pause;;
-      2) domain_rule_menu;;
+      1) inbound_outbound_menu;;
+      2) template_library_menu;;
       3) run_menu_action add_outbound; pause;;
       4) run_menu_action show_outbound_details; pause;;
       5) run_menu_action delete_outbound; pause;;
@@ -435,20 +442,22 @@ outbound_menu() {
 }
 
 certificate_menu() {
-  local choice
+  local choice cf_state
   while true; do
     ui_page "TLS 证书" "主菜单"
     ui_field "托管证书" "$(managed_certificate_count) 张"
-    ui_section "证书"
-    ui_option 1 "Let's Encrypt 签发"
+    if load_cloudflare_credentials 2>/dev/null; then cf_state=已配置; else cf_state=未配置; fi
+    ui_field "Cloudflare" "$(ui_status "$cf_state")"
+    ui_section "签发、导入与查看"
+    ui_option 1 "Let's Encrypt 自动签发"
     ui_option 2 "导入已有证书"
     ui_option 3 "查看托管证书"
     ui_option 4 "删除托管证书"
-    ui_section "DNS 与续期"
+    ui_section "自动续期与凭据"
     ui_option 5 "Cloudflare DNS 凭据"
     ui_option 6 "立即检查并续期"
     ui_footer "返回主菜单"
-    read -r -p "  请选择: " choice || { echo; return; }
+    read -r -p "  请选择: " choice || { cancel_input; return 0; }
     case $choice in
       1) run_menu_action issue_certificate; pause;;
       2) run_menu_action import_certificate; pause;;
@@ -479,6 +488,7 @@ service_menu() {
     ui_field "服务状态" "$(ui_status "$svc_summary")"
     ui_field "开机自启" "$(ui_status "$boot_summary")"
     ui_field "sing-box" "$ver_summary"
+    ui_field "TCP BBR" "$(ui_status "$(bbr_state_summary)")"
     ui_section "服务操作"
     case $svc_summary in
       运行中) ui_option 1 "停止服务" ;;
@@ -490,14 +500,16 @@ service_menu() {
     ui_section "维护"
     ui_option 4 "查看日志"
     ui_option 5 "安装 / 更新 sing-box"
+    ui_option 6 "BBR 启用 / 关闭"
     ui_footer "返回主菜单"
-    read -r -p "  请选择: " choice || { echo; return; }
+    read -r -p "  请选择: " choice || { cancel_input; return 0; }
     case $choice in
       1) run_menu_action toggle_service_running; pause;;
       2) run_menu_action service_action restart; pause;;
       3) run_menu_action toggle_service_startup; pause;;
       4) run_menu_action service_logs 100; pause;;
       5) run_menu_action install_or_update_sing_box; pause;;
+      6) run_menu_action toggle_bbr; pause;;
       0) return;; *) warn "无效选项。"; pause;;
     esac
   done
@@ -509,30 +521,29 @@ show_main_inbounds() {
 }
 
 traffic_menu() {
-  local choice
+  local choice refresh_failed=0
   while true; do
     ui_page "流量信息" "主菜单"
+    if ((refresh_failed)); then warn "流量刷新未完成，请查看当前记录或重试。"; fi
     traffic_show "" "" --menu || true
-    ui_section "统计与额度"
+    ui_section "统计操作"
     ui_option 1 "刷新流量"
-    ui_option 2 "流量限制"
-    ui_section "记录与周期"
-    ui_option 3 "清空指定入站记录"
-    ui_option 4 "清空全部流量记录"
+    ui_option 2 "清空指定入站记录"
+    ui_option 3 "清空全部流量记录"
+    ui_option 4 "设置月度统计起点"
     if traffic_is_enabled; then ui_option 5 "停止流量统计"; else ui_option 5 "开启流量统计"; fi
-    ui_option 6 "设置月度统计起点"
     ui_footer "返回主菜单"
-    read -r -p "  请选择: " choice || { echo; return; }
+    read -r -p "  请选择: " choice || { cancel_input; return 0; }
+    refresh_failed=0
     case $choice in
-      1) info "正在刷新流量…"; run_menu_action traffic_collect;;
-      2) traffic_limit_menu;;
-      3) run_menu_action traffic_clear_tag_records; pause;;
-      4) run_menu_action traffic_clear_all_records; pause;;
+      1) info "正在刷新流量…"; ( traffic_collect ) || refresh_failed=1;;
+      2) run_menu_action traffic_clear_tag_records; pause;;
+      3) run_menu_action traffic_clear_all_records; pause;;
+      4) run_menu_action traffic_period_set; pause;;
       5)
         if traffic_is_enabled; then run_menu_action traffic_disable; else run_menu_action traffic_enable; fi
         pause
         ;;
-      6) run_menu_action traffic_period_set; pause;;
       0) return;;
       *) warn "无效选项。"; pause;;
     esac
@@ -540,37 +551,39 @@ traffic_menu() {
 }
 
 traffic_limit_menu() {
-  local choice
+  local choice enabled refresh_failed=0
   while true; do
-    ui_page "月度流量限制" "主菜单 › 流量信息"
+    ui_page "月度流量限制" "主菜单"
+    if ((refresh_failed)); then warn "流量刷新未完成，请查看当前记录或重试。"; fi
     traffic_limits_show --menu || true
     ui_section "额度操作"
+    enabled=0
+    ui_option 1 "刷新流量"
     if traffic_limits_are_enabled; then
-      ui_option 1 "刷新状态"
+      enabled=1
       ui_option 2 "设置 / 修改入站额度"
       ui_option 3 "取消入站额度"
       ui_option 4 "关闭流量限制"
     else
-      ui_option 1 "启用流量限制"
+      ui_option 4 "启用流量限制"
     fi
-    ui_footer "返回流量信息"
-    read -r -p "  请选择: " choice || { echo; return; }
-    if traffic_limits_are_enabled; then
-      case $choice in
-        1) info "正在刷新流量…"; run_menu_action traffic_collect;;
-        2) run_menu_action traffic_limit_set; pause;;
-        3) run_menu_action traffic_limit_remove; pause;;
-        4) run_menu_action traffic_limits_disable; pause;;
-        0) return 0;;
-        *) warn "无效选项。"; pause;;
-      esac
-    else
-      case $choice in
-        1) run_menu_action traffic_limits_enable; pause;;
-        0) return 0;;
-        *) warn "无效选项。"; pause;;
-      esac
-    fi
+    ui_footer "返回主菜单"
+    read -r -p "  请选择: " choice || { cancel_input; return 0; }
+    refresh_failed=0
+    case $choice in
+      1) info "正在刷新流量…"; ( traffic_collect ) || refresh_failed=1;;
+      2)
+        if ((enabled)); then run_menu_action traffic_limit_set; else warn "无效选项。"; fi
+        pause;;
+      3)
+        if ((enabled)); then run_menu_action traffic_limit_remove; else warn "无效选项。"; fi
+        pause;;
+      4)
+        if ((enabled)); then run_menu_action traffic_limits_disable; else run_menu_action traffic_limits_enable; fi
+        pause;;
+      0) return 0;;
+      *) warn "无效选项。"; pause;;
+    esac
   done
 }
 
@@ -584,18 +597,20 @@ main_menu() {
     ui_section "代理与路由"
     ui_option 1 "入站管理"
     ui_option 2 "出站管理"
-    ui_section "证书与流量"
+    ui_section "安全与证书"
     ui_option 3 "TLS 证书"
-    ui_option 4 "流量信息"
+    ui_section "流量与配额"
+    ui_option 4 "流量限制"
+    ui_option 5 "流量信息"
     ui_section "系统与运维"
-    ui_option 5 "BBR 启用 / 关闭"
     ui_option 6 "服务管理"
     ui_option 7 "卸载"
     ui_footer "退出"
-    read -r -p "  请选择: " choice || { echo; return; }
+    read -r -p "  请选择: " choice || { cancel_input; return 0; }
     case $choice in
-      1) inbound_menu;; 2) outbound_menu;; 3) certificate_menu;; 4) traffic_menu;;
-      5) run_menu_action toggle_bbr; pause;; 6) service_menu;; 7) clear_screen; run_menu_action uninstall_sing_box; pause;;
+      1) inbound_menu;; 2) outbound_menu;; 3) certificate_menu;; 4) traffic_limit_menu;;
+      5) traffic_menu;; 6) service_menu;;
+      7) ui_page "卸载清理" "主菜单"; run_menu_action uninstall_sing_box; pause;;
       0) return;; *) warn "无效选项。"; pause;;
     esac
   done

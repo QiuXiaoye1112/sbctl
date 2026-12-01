@@ -66,7 +66,13 @@ prompt_value() {
 }
 
 prompt_port() { printf -v "$1" '%s' "$case_port"; }
-prompt_inbound_ip() { printf -v "$1" '%s' "$case_listen"; }
+prompt_inbound_ip() {
+  if [[ $case_security != none && -z ${tls:-} ]]; then
+    printf 'security configuration must precede the listener picker\n' >&2
+    return 1
+  fi
+  printf -v "$1" '%s' "$case_listen"
+}
 prompt_optional() { printf -v "$1" '%s' "${case_username:-}"; }
 prompt_secret() {
   if [[ $2 == "混淆密码" ]]; then

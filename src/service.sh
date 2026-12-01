@@ -324,8 +324,10 @@ install_sing_box_release() {
   arch=$(detect_sing_box_arch) || return 1
   work_dir=$(create_sing_box_work_dir) || { error "无法创建 sing-box 临时目录。"; return 1; }
   SING_BOX_DOWNLOADED_BINARY=""; SING_BOX_DOWNLOADED_PLATFORM=""
+  info "正在从 SagerNet 官方 GitHub Release 下载 sing-box ${version}（${arch}）…"
   if ! download_sing_box_release "$version" "$arch" "$work_dir"; then rm -rf -- "$work_dir"; return 1; fi
   candidate=$SING_BOX_DOWNLOADED_BINARY
+  info "正在校验核心和现有配置…"
   if ! verify_sing_box_binary "$candidate" "$version"; then rm -rf -- "$work_dir"; return 1; fi
   if [[ -f $CONFIG_FILE ]] && ! "$candidate" check -c "$CONFIG_FILE" >/dev/null 2>&1; then
     rm -rf -- "$work_dir"; error "新 sing-box 核心无法通过当前配置检查，未替换旧核心。"; return 1
@@ -381,9 +383,18 @@ install_sing_box_release() {
   if ((failed == 0)); then _record_sing_box_install "$version" "$arch" "$SING_BOX_VERIFIED_SHA256" "$SING_BOX_DOWNLOADED_PLATFORM" || failed=1; fi
   if ((failed == 0)); then create_service_definition || failed=1; fi
   if ((failed == 0)); then install_quick_command || failed=1; fi
-  if ((failed == 0)); then service_enable || failed=1; fi
   if ((failed == 0)); then
-    if ((old_active)); then service_restart || failed=1; else service_start || failed=1; fi
+    info "正在启用 sing-box 开机自启…"
+    service_enable || failed=1
+  fi
+  if ((failed == 0)); then
+    if ((old_active)); then
+      info "正在重启 sing-box 服务…"
+      service_restart || failed=1
+    else
+      info "正在启动 sing-box 服务…"
+      service_start || failed=1
+    fi
   fi
   if ((failed == 0)) && ! wait_for_sing_box_service; then failed=1; fi
 
@@ -409,7 +420,6 @@ install_sing_box_release() {
   fi
 
   rm -f -- "$backup" "$meta_snapshot" "$config_snapshot" "$service_snapshot"; rm -rf -- "$work_dir"
-  info "已通过 SagerNet 官方 GitHub Release 安装 sing-box ${version}（${arch}）。"
 }
 
 require_sing_box() { refresh_binary_path; sing_box_installed || die "sing-box 尚未安装，请先运行 sbctl install。"; }
@@ -520,11 +530,15 @@ install_quick_command() {
 
 install_or_update_sing_box() {
   ensure_dependencies install
-  install_sing_box_release "${1-}" || die "sing-box 官方 Release 安装/更新失败；原核心与服务已保留。"
+  local diagnostic_seq=${SBCTL_DIAGNOSTIC_SEQ:-0}
+  if ! install_sing_box_release "${1-}"; then
+    warn_if_no_diagnostic "$diagnostic_seq" "sing-box 核心安装或更新失败。"
+    return 1
+  fi
   if traffic_is_enabled; then
     traffic_runtime_ensure || warn "sing-box 已安装，但流量统计运行时恢复失败。"
   fi
-  info "sing-box 已就绪：$($SING_BOX_BIN version | sed -n '1p')"
+  info "安装完成，sing-box 服务正在运行：$("$SING_BOX_BIN" version | sed -n '1p')"
 }
 
 show_status() {

@@ -115,7 +115,7 @@ hy2_modify_bandwidth() {
   ' "$CONFIG_FILE") || { error "找不到 Hysteria2 入站：$tag"; return 1; }
   IFS=$'\t' read -r current_up current_down <<<"$current"
 
-  ui_page "修改上下行限速 · ${tag}" "主菜单 › 入站管理"
+  ui_section "修改上下行限速"
   ui_field "当前上行" "$(hy2_bandwidth_display "$current_up")"
   ui_field "当前下行" "$(hy2_bandwidth_display "$current_down")"
   printf '\n  回车保留当前设置，输入 0 表示不限。\n'
@@ -136,7 +136,7 @@ hy2_modify_bandwidth() {
     if jq -es '.[0] == .[1]' "$CONFIG_FILE" "$tmp" >/dev/null; then
       info "上下行限速未更改。"
     else
-      apply_candidate "$tmp" || rc=$?
+      if apply_candidate "$tmp"; then info "入站 ${tag} 的上下行限速已更新。"; else rc=$?; fi
     fi
   else
     rc=$?
@@ -394,7 +394,7 @@ hy2_hop_configure() {
   choice=1
   if [[ -n $current && $assume_yes != 1 ]]; then
     printf '当前端口跳跃范围: %s\n1) 修改范围\n2) 关闭\n0) 返回\n' "$current"
-    read -r -p "请选择: " choice || { echo; return 0; }
+    read -r -p "请选择: " choice || { cancel_input; return 0; }
     case $choice in 1|2) ;; 0) return 0;; *) warn "无效选项。"; return 1;; esac
   fi
 

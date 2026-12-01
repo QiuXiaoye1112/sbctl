@@ -281,7 +281,8 @@ traffic_rules_restore() {
 }
 : >"$event_file"
 before=$(cat "$TRAFFIC_FILE")
-traffic_menu <<<$'2\n0\n0' >/dev/null
+traffic_menu <<<0 >/dev/null
+traffic_limit_menu <<<0 >/dev/null
 traffic_limit_set anytls <<<'3' >/dev/null
 traffic_clear_all_records <<<N >/dev/null
 confirm() { return 1; }
