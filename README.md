@@ -51,7 +51,7 @@ CI 使用真实 sing-box `1.13.18` 校验 fallback 配置并执行 TCP 黑洞回
 通用 Linux（需要 root）：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/QiuXiaoye1112/sbctl/main/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/QiuXiaoye1112/sbctl/main/install.sh | bash
 ```
 
 Alpine Linux（以 root 运行）：
