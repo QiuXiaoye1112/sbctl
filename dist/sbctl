@@ -6,7 +6,7 @@ set -Eeuo pipefail
 IFS=$'\n\t'
 
 readonly SBCTL_VERSION="0.5.0"
-readonly SBCTL_BUILD_COMMIT="6a4b74303090"
+readonly SBCTL_BUILD_COMMIT="d6a8896b69cf"
 readonly PROJECT_REPO="QiuXiaoye1112/sbctl"
 readonly SCRIPT_DOWNLOAD_URL="${SBCTL_SCRIPT_URL:-https://github.com/${PROJECT_REPO}/raw/refs/heads/main/dist/sbctl}"
 readonly SING_BOX_MIN_VERSION="1.12.0"
@@ -118,11 +118,16 @@ pause() {
   read -r -p "  按回车键返回菜单..." _ || true
 }
 
+cancel_input() {
+  SBCTL_INPUT_CANCELLED=1
+  printf '\n'
+}
+
 confirm() {
   local prompt=${1:-"确定继续吗？"} default=${2:-N} answer suffix
   [[ $default == Y ]] && suffix='[Y/n]' || suffix='[y/N]'
   if [[ ! -t 0 ]]; then [[ $default == Y ]]; return; fi
-  read -r -p "${prompt} ${suffix} " answer || { echo; return 1; }
+  read -r -p "${prompt} ${suffix} " answer || { cancel_input; return 1; }
   answer=${answer:-$default}
   [[ $answer =~ ^[Yy]$ ]]
 }
@@ -132,10 +137,10 @@ prompt_value() {
   printf -v "$__var" '%s' ''
   while true; do
     if [[ -n $default ]]; then
-      read -r -p "${prompt} [${default}]: " __input || return 1
+      read -r -p "${prompt} [${default}]: " __input || { cancel_input; return 1; }
       __input=${__input:-$default}
     else
-      read -r -p "${prompt}: " __input || return 1
+      read -r -p "${prompt}: " __input || { cancel_input; return 1; }
     fi
     [[ -n $__input ]] || { warn "此项不能为空。"; continue; }
     printf -v "$__var" '%s' "$__input"
@@ -146,7 +151,7 @@ prompt_value() {
 prompt_optional() {
   local __var=$1 prompt=$2 __input=""
   printf -v "$__var" '%s' ''
-  read -r -p "${prompt}: " __input || return 1
+  read -r -p "${prompt}: " __input || { cancel_input; return 1; }
   printf -v "$__var" '%s' "$__input"
 }
 
@@ -164,31 +169,37 @@ prompt_secret() {
   local __var=$1 prompt=$2 generated=${3-} __input=""
   printf -v "$__var" '%s' ''
   if [[ -n $generated ]]; then
-    read -r -p "${prompt}（留空自动生成）: " __input || return 1
+    read -r -p "${prompt}（留空自动生成）: " __input || { cancel_input; return 1; }
     __input=${__input:-$generated}
   else
-    while [[ -z $__input ]]; do read -r -p "${prompt}: " __input || return 1; done
+    while [[ -z $__input ]]; do
+      read -r -p "${prompt}: " __input || { cancel_input; return 1; }
+    done
   fi
   printf -v "$__var" '%s' "$__input"
 }
 
 choose() {
   local __var=$1 prompt=$2; shift 2
-  local options=("$@") __choice="" i
+  local options=("$@") __choice="" i __index __count=$#
   printf -v "$__var" '%s' ''
   ui_section "$prompt"
   for ((i=0;i<${#options[@]};i++)); do ui_option "$((i+1))" "${options[$i]}"; done
   while true; do
-    read -r -p "  请选择 [1-${#options[@]}]: " __choice || { echo; return 1; }
-    if [[ $__choice =~ ^[0-9]+$ ]] && ((__choice>=1 && __choice<=${#options[@]})); then
-      printf -v "$__var" '%s' "$__choice"; return 0
+    read -r -p "  请选择 [1-${__count}]: " __choice || { cancel_input; return 1; }
+    if [[ $__choice =~ ^0*([1-9][0-9]*)$ ]]; then
+      __index=${BASH_REMATCH[1]}
+      if ((${#__index} <= ${#__count} && __index <= __count)); then
+        printf -v "$__var" '%s' "$__index"; return 0
+      fi
     fi
     warn "无效选项。"
   done
 }
 
 run_menu_action() {
-  local status diagnostic_file=""
+  local status diagnostic_file="" previous_err_trap
+  previous_err_trap=$(trap -p ERR)
   diagnostic_file=$(mktemp "${TMPDIR:-/tmp}/sbctl-action.XXXXXX" 2>/dev/null) || true
   # ERR traps still fire when `errexit` is disabled. Temporarily remove the
   # outer session trap so a failed action can be captured instead of exiting
@@ -197,14 +208,14 @@ run_menu_action() {
   set +e
   (
     set -Eeuo pipefail
+    SBCTL_INPUT_CANCELLED=0
     [[ -z $diagnostic_file ]] || export SBCTL_ACTION_DIAGNOSTIC_FILE="$diagnostic_file"
-    trap - ERR
-    trap cleanup_action_on_exit EXIT
+    trap 'status=$?; cleanup_action_on_exit; if [[ $SBCTL_INPUT_CANCELLED == 1 ]]; then exit 0; fi; exit "$status"' EXIT
     "$@"
   )
   status=$?
   set -e
-  trap on_error ERR
+  if [[ -n $previous_err_trap ]]; then eval "$previous_err_trap"; fi
   if ((status != 0)) && { [[ -z $diagnostic_file ]] || [[ ! -s $diagnostic_file ]]; }; then
     warn "操作未完成，脚本仍在运行。"
   fi
@@ -695,7 +706,10 @@ ensure_dependencies() {
   require_root "$@"
   local missing=() c
   for c in curl jq openssl tar gzip; do command_exists "$c" || missing+=("$c"); done
-  ((${#missing[@]} == 0)) || install_packages "${missing[@]}"
+  if ((${#missing[@]} > 0)); then
+    info "正在安装依赖：${missing[*]}"
+    install_packages "${missing[@]}"
+  fi
 }
 
 # Compare socket addresses independently of their textual IPv6 representation.
@@ -1334,20 +1348,30 @@ validate_reality_target() {
 }
 
 build_certificate_tls() {
-  local __json=$1 __host=${2-} identifier sni cert key
-  if (( $(managed_certificate_count) > 0 )) && confirm "使用托管证书？" Y; then
+  local __json=$1 __host=${2-} source=${3-} current_cert=${4-} current_key=${5-}
+  local identifier sni cert key
+  if [[ -z $source ]]; then
+    source=files
+    if (( $(managed_certificate_count) > 0 )) && confirm "使用托管证书？" Y; then
+      source=managed
+    elif [[ ${SBCTL_INPUT_CANCELLED:-0} == 1 ]]; then
+      return 1
+    fi
+  fi
+  if [[ $source == managed ]]; then
     select_managed_certificate identifier || return 1
     cert="$CERT_DIR/${identifier}.crt"; key="$CERT_DIR/${identifier}.key"
+    info "使用托管证书：${identifier}"
   else
-    prompt_value cert "证书文件绝对路径" || return 1
-    prompt_value key "私钥文件绝对路径" || return 1
+    prompt_value cert "证书文件绝对路径" "$current_cert" || return 1
+    prompt_value key "私钥文件绝对路径" "$current_key" || return 1
     [[ $cert == /* && $key == /* ]] || { warn "证书和私钥必须使用绝对路径。"; return 1; }
     local managed_path managed_lexical resolved_path lexical_path path
     managed_path=$(realpath -m -- "$CERT_DIR") || return 1
     managed_lexical=$(realpath -ms -- "$CERT_DIR") || return 1
     for path in "$cert" "$key"; do
       lexical_path=$(realpath -ms -- "$path") || return 1
-      resolved_path=$(realpath -e -- "$path") || return 1
+      resolved_path=$(realpath -e -- "$path" 2>/dev/null) || { warn "证书或私钥文件不存在或不可读：$path"; return 1; }
       if [[ $resolved_path == "$managed_path" || $resolved_path == "$managed_path/"* || $lexical_path == "$managed_lexical" || $lexical_path == "$managed_lexical/"* ]]; then
         warn "外部证书和私钥不能位于托管证书目录内。"; return 1
       fi
@@ -1355,6 +1379,7 @@ build_certificate_tls() {
   fi
   validate_certificate_pair "$cert" "$key" || { warn "证书无效、已过期或与私钥不匹配。"; return 1; }
   prompt_certificate_server_name sni "$cert" || return 1
+  info "客户端 TLS SNI：${sni}"
   printf -v "$__json" '%s' "$(jq -n --arg sni "$sni" --arg cert "$cert" --arg key "$key" '{enabled:true,server_name:$sni,certificate_path:$cert,key_path:$key,min_version:"1.2"}')"
   [[ -z $__host ]] || printf -v "$__host" '%s' "$sni"
 }
@@ -1566,7 +1591,7 @@ hy2_modify_bandwidth() {
   ' "$CONFIG_FILE") || { error "找不到 Hysteria2 入站：$tag"; return 1; }
   IFS=$'\t' read -r current_up current_down <<<"$current"
 
-  ui_page "修改上下行限速 · ${tag}" "主菜单 › 入站管理"
+  ui_section "修改上下行限速"
   ui_field "当前上行" "$(hy2_bandwidth_display "$current_up")"
   ui_field "当前下行" "$(hy2_bandwidth_display "$current_down")"
   printf '\n  回车保留当前设置，输入 0 表示不限。\n'
@@ -1587,7 +1612,7 @@ hy2_modify_bandwidth() {
     if jq -es '.[0] == .[1]' "$CONFIG_FILE" "$tmp" >/dev/null; then
       info "上下行限速未更改。"
     else
-      apply_candidate "$tmp" || rc=$?
+      if apply_candidate "$tmp"; then info "入站 ${tag} 的上下行限速已更新。"; else rc=$?; fi
     fi
   else
     rc=$?
@@ -1845,7 +1870,7 @@ hy2_hop_configure() {
   choice=1
   if [[ -n $current && $assume_yes != 1 ]]; then
     printf '当前端口跳跃范围: %s\n1) 修改范围\n2) 关闭\n0) 返回\n' "$current"
-    read -r -p "请选择: " choice || { echo; return 0; }
+    read -r -p "请选择: " choice || { cancel_input; return 0; }
     case $choice in 1|2) ;; 0) return 0;; *) warn "无效选项。"; return 1;; esac
   fi
 
@@ -2056,48 +2081,47 @@ prompt_inbound_ip() {
 }
 
 build_inbound() {
-  local __json=$1 __host=$2 __public=$3 __hop=${4-} choice type tag listen port client_host="" tls="" reality_public="" name="" password="" uuid="" flow="" obfs_choice="" obfs_password="" up="" down="" selected_hop_range="" transport_json="null" ws_path=""
+  local __json=$1 __host=$2 __public=$3 __hop=${4-} choice type tag listen port
+  local tls="" reality_public="" name="" password="" obfs_choice obfs_password="" up="" down=""
+  local hop_choice=1 selected_hop_range=""
   choose choice "选择入站协议" "AnyTLS" "Hysteria2" "SOCKS5" "HTTP" || return 1
   case $choice in 1) type=anytls;; 2) type=hysteria2;; 3) type=socks;; 4) type=http;; esac
-  ui_section "监听与连接"
-  prompt_tag tag "${type}-$(random_hex 2)" || return 1
-  prompt_inbound_ip listen || return 1
-  client_host=$listen
 
   case $type in
     anytls)
+      ui_section "传输与安全配置"
       choose choice "选择 TLS 安全层" "REALITY" "证书 TLS" || return 1
       if [[ $choice == 1 ]]; then
         build_reality_tls tls reality_public || return 1
       else
         build_certificate_tls tls || return 1
       fi
-      prompt_port port "" "" "$listen" "$type" || return 1
       ;;
     hysteria2)
+      ui_section "传输与安全配置"
       build_certificate_tls tls || return 1
-      local hop_choice
-      choose hop_choice "端口模式" "普通端口" "端口跳跃" || return 1
-      if [[ $hop_choice == 2 ]]; then
-        while true; do
-          prompt_value selected_hop_range "端口跳跃范围" "30000-50000" || return 1
-          validate_hy2_hop_range "$selected_hop_range" && break
-          warn "格式：起始端口-结束端口，起始端口必须小于结束端口。"
-        done
-        if ! hy2_hop_check_conflicts "$selected_hop_range" "$tag" "$listen"; then
-          return 1
-        fi
-        prompt_hy2_internal_port port "$selected_hop_range" "$listen" || return 1
-      else
-        prompt_port port "" "" "$listen" "$type" || return 1
-      fi
-      ;;
-    socks|http)
-      prompt_port port "" "" "$listen" "$type" || return 1
       ;;
   esac
 
-  ui_section "用户与认证"
+  ui_section "监听参数与连接地址"
+  prompt_tag tag "${type}-$(random_hex 2)" || return 1
+  prompt_inbound_ip listen || return 1
+  if [[ $type == hysteria2 ]]; then
+    choose hop_choice "端口模式" "普通端口" "端口跳跃" || return 1
+  fi
+  if [[ $hop_choice == 2 ]]; then
+    while true; do
+      prompt_value selected_hop_range "端口跳跃范围" "30000-50000" || return 1
+      validate_hy2_hop_range "$selected_hop_range" && break
+      warn "格式：起始端口-结束端口，起始端口必须小于结束端口。"
+    done
+    hy2_hop_check_conflicts "$selected_hop_range" "$tag" "$listen" || return 1
+    prompt_hy2_internal_port port "$selected_hop_range" "$listen" || return 1
+  else
+    prompt_port port "" "" "$listen" "$type" || return 1
+  fi
+
+  ui_section "创建初始访问用户"
   case $type in
     anytls)
       prompt_value name "用户名称" "user-$(random_hex 2)" || return 1
@@ -2120,7 +2144,7 @@ build_inbound() {
       protocol_build_proxy "$__json" "$type" "$tag" "$listen" "$port" "$name" "$password"
       ;;
   esac
-  printf -v "$__host" '%s' "$client_host"
+  printf -v "$__host" '%s' "$listen"
   printf -v "$__public" '%s' "$reality_public"
   [[ -z $__hop ]] || printf -v "$__hop" '%s' "$selected_hop_range"
 }
@@ -2150,8 +2174,10 @@ add_inbound() {
     if [[ -n $hop_range ]]; then
       info "Hysteria2 端口跳跃已启用：${hop_range} -> UDP $(jq -r '.listen_port' <<<"$inbound")"
     fi
-    heading "入站已创建"
-    show_inbound "$tag"
+    local listener
+    listener=$(uri_host "$(jq -r '.listen' <<<"$inbound")")
+    info "实际监听：${listener}:$(jq -r '.listen_port' <<<"$inbound")"
+    info "入站 ${tag} 已创建。"
     print_share "$tag" "" || true
   else
     rc=$?
@@ -2319,15 +2345,28 @@ modify_inbound_basic() {
   apply_candidate_with_meta "$tmp" "$meta_tmp" 1 || rc=$?
   rm -f "$tmp"
   [[ -z $meta_tmp ]] || rm -f "$meta_tmp"
+  if ((rc == 0)); then
+    case $mode in
+      address) info "客户端连接地址已更新为 ${listen}。请重新获取分享信息。";;
+      port) info "监听端口已更新为 ${port}。请重新获取分享信息。";;
+      both) info "监听设置已更新。请重新获取分享信息。";;
+    esac
+  fi
   return "$rc"
 }
 
 modify_inbound_certificate() {
   ensure_dependencies inbound-security; require_supported_core; ensure_config
-  local tag=$1 tls tmp rc=0
+  local tag=$1 source=${2-} current_cert="" current_key="" tls tmp rc=0
   inbound_exists "$tag" || die "找不到入站：$tag"
   jq -e --arg tag "$tag" '.inbounds[]|select(.tag==$tag)|.tls.enabled==true and (.tls.reality.enabled!=true)' "$CONFIG_FILE" >/dev/null || { error '该入站未使用证书 TLS。'; return 1; }
-  build_certificate_tls tls || return 1
+  if [[ $source == files ]]; then
+    current_cert=$(jq -r --arg tag "$tag" '.inbounds[]|select(.tag==$tag)|.tls.certificate_path // empty' "$CONFIG_FILE")
+    current_key=$(jq -r --arg tag "$tag" '.inbounds[]|select(.tag==$tag)|.tls.key_path // empty' "$CONFIG_FILE")
+    [[ $current_cert != "${CERT_DIR%/}/"* ]] || current_cert=""
+    [[ $current_key != "${CERT_DIR%/}/"* ]] || current_key=""
+  fi
+  build_certificate_tls tls "" "$source" "$current_cert" "$current_key" || return 1
   tmp=$(temp_file) || return 1
   if ! jq --arg tag "$tag" --argjson tls "$tls" '(.inbounds[]|select(.tag==$tag)|.tls) |= (.certificate_path=$tls.certificate_path | .key_path=$tls.key_path | .server_name=$tls.server_name)' "$CONFIG_FILE" >"$tmp"; then
     rm -f "$tmp"; return 1
@@ -3296,10 +3335,14 @@ update_domain_template_outbound() {
 # Pure display — only sbctl's strict canonical domain rules are shown.
 list_domain_rules() {
   ensure_dependencies outbound-rule-list; ensure_config
-  local inbound=${1-} context=${2-} row group_inbound="" number=0 match domain outbound group_start display match_label hide_templates=0 owned
+  local inbound=${1-} context=${2-} row group_inbound="" number=0 match domain outbound group_start display match_label hide_templates=0 owned='[]'
   [[ -z $inbound ]] || inbound_exists "$inbound" || die "找不到入站：$inbound"
-  [[ $context == --menu ]] && hide_templates=1
-  owned=$(jq -c '.domainTemplates.managed // []' "$META_FILE")
+  if [[ $context == --menu ]]; then
+    hide_templates=1
+    if [[ -e $META_FILE ]]; then
+      owned=$(jq -ce '(.domainTemplates.managed // []) | arrays' "$META_FILE") || return 1
+    fi
+  fi
   row=$(jq -r --arg inbound "$inbound" --arg hideTemplates "$hide_templates" --argjson owned "$owned" "$(_sbctl_managed_domain_rule_filter)
     def template_owned:
       (. as \$rule | any(\$owned[];
@@ -5400,7 +5443,7 @@ internal_traffic_watch() {
 validate_email_address() { [[ ${1:-} == *@*.* && ${1:-} != *" "* ]]; }
 validate_certificate_identifier() { [[ ${1:-} =~ ^[A-Za-z0-9_.-]+$ ]]; }
 
-certbot_supports_ip() { [[ -x $CERTBOT_BIN ]] && "$CERTBOT_BIN" --help all 2>/dev/null | grep -q -- '--ip-address'; }
+certbot_supports_ip() { [[ -x $CERTBOT_BIN ]] && "$CERTBOT_BIN" --help all 2>/dev/null | grep -F -- '--ip-address' >/dev/null; }
 
 certbot_nginx_available() {
   [[ -x $CERTBOT_VENV/bin/python ]] && "$CERTBOT_VENV/bin/python" -c 'import certbot_nginx' >/dev/null 2>&1
@@ -5676,9 +5719,21 @@ _issue_domain_http() {
       [[ $force == 1 ]] && nginx_args+=(--force-renewal)
       certbot_issue_cmd "$domain" "${nginx_args[@]}"
       ;;
-    apache) warn "80 端口被 Apache 占用；请改用 DNS 手动验证。"; return 1;;
-    *) warn "80 端口被其他程序占用或无法识别；请改用 DNS 手动验证。"; return 1;;
+    *) warn "HTTP 自动验证无法使用 80 端口，请选择 HTTP Webroot 或 DNS 验证。"; return 1;;
   esac
+}
+
+_issue_http_webroot() {
+  local subject=$1 cert_name=$2 email=$3 force=$4 webroot=$5 mode=$6
+  local args=(certonly --webroot --webroot-path "$webroot" --non-interactive --agree-tos \
+    --preferred-challenges http --cert-name "$cert_name" -m "$email")
+  if [[ $mode == ip ]]; then
+    args+=(--preferred-profile shortlived --ip-address "$subject")
+  else
+    args+=(-d "$subject")
+  fi
+  [[ $force == 0 ]] || args+=(--force-renewal)
+  certbot_issue_cmd "$cert_name" "${args[@]}"
 }
 
 _issue_domain_manual_dns() {
@@ -5705,7 +5760,7 @@ _issue_ip_certificate() {
       fi
       ((was_active)) && { service_start; CERT_STOPPED_SERVICE=0; }
       ;;
-    *) warn "公网 IP 证书必须使用 80 端口 HTTP 验证，但端口 80 当前不可用。"; return 1;;
+    *) warn "HTTP Standalone 无法使用 80 端口。若现有 HTTP 服务可提供验证文件，请选择 HTTP Webroot。"; return 1;;
   esac
 }
 
@@ -5722,8 +5777,7 @@ _issue_domain_cloudflare() {
 # ---- canonical issue_certificate (includes Cloudflare DNS path) ----
 issue_certificate() {
   ensure_dependencies cert-issue
-  ensure_certbot_environment
-  local subject=${1-} email=${2-} mode=domain verify_method="" identifier cert_name validation auto_renew=false force=0 changed=0
+  local subject=${1-} email=${2-} mode=domain verify_method="" webroot="" identifier cert_name validation auto_renew=false force=0 changed=0
   if [[ -z $subject ]]; then
     local default_subject=""
     default_subject=$(detect_public_ipv4 || true); [[ -n $default_subject ]] || default_subject=$(detect_public_ipv6 || true)
@@ -5740,17 +5794,35 @@ issue_certificate() {
   if [[ $mode == domain ]]; then
     choose verify_method "选择验证方式" \
       "Cloudflare DNS（自动验证/自动续期）" \
-      "HTTP（自动续期，需要 80 端口）" \
-      "DNS（手动添加 TXT，不自动续期）" || return 1
+      "HTTP 自动验证（Standalone / nginx）" \
+      "DNS（手动添加 TXT，不自动续期）" \
+      "HTTP Webroot（使用现有网站，自动续期）" || return 1
     case $verify_method in
       1) verify_method=dns-cloudflare;;
       2) verify_method=http;;
       3) verify_method=dns-manual;;
+      4) verify_method=http-webroot;;
     esac
-    if [[ $verify_method == dns-cloudflare ]] && ! load_cloudflare_credentials; then
-      info "首次使用 Cloudflare DNS 自动验证，需要配置 Cloudflare 邮箱和 Global API Key。"
-      save_cloudflare_credentials || return 1
+  else
+    info "公网 IP 证书使用 HTTP 验证，需要开放 TCP 80 端口。"
+    if ! choose verify_method "选择验证方式" \
+      "HTTP Standalone（需要 Certbot 监听 80 端口）" \
+      "HTTP Webroot（使用现有网站，自动续期）"; then
+      # Keep the existing CLI behavior when invoked with an IP, email, and closed stdin.
+      [[ ! -t 0 && -n ${1-} && -n ${2-} ]] || return 1
+      SBCTL_INPUT_CANCELLED=0
+      verify_method=1
     fi
+    if [[ $verify_method == 2 ]]; then verify_method=http-webroot; else verify_method=http; fi
+  fi
+
+  if [[ $verify_method == http-webroot ]]; then
+    info "现有 HTTP 服务需通过公网 80 端口为 ${subject} 提供 /.well-known/acme-challenge/ 下的文件。"
+    while true; do
+      prompt_value webroot "网站根目录（绝对路径）" || return 1
+      [[ $webroot == /* && -d $webroot ]] && break
+      warn "请输入已存在的网站根目录的绝对路径。"
+    done
   fi
 
   while [[ -z $email ]]; do
@@ -5767,8 +5839,21 @@ issue_certificate() {
     force=1
   fi
 
+  if [[ $verify_method == dns-cloudflare ]] && ! load_cloudflare_credentials; then
+    info "首次使用 Cloudflare DNS 自动验证，需要配置 Cloudflare 邮箱和 Global API Key。"
+    save_cloudflare_credentials || return 1
+  fi
+  ensure_certbot_environment || return 1
+
   local diagnostic_seq
-  if [[ $mode == ip ]]; then
+  if [[ $verify_method == http-webroot ]]; then
+    validation=http-webroot; auto_renew=true
+    diagnostic_seq=${SBCTL_DIAGNOSTIC_SEQ:-0}
+    if ! _issue_http_webroot "$subject" "$cert_name" "$email" "$force" "$webroot" "$mode"; then
+      warn_if_no_diagnostic "$diagnostic_seq" "Webroot 证书签发失败，请检查公网 80 端口和验证文件路径。"
+      return 1
+    fi
+  elif [[ $mode == ip ]]; then
     validation=http-standalone; auto_renew=true
     diagnostic_seq=${SBCTL_DIAGNOSTIC_SEQ:-0}
     if ! _issue_ip_certificate "$subject" "$email" "$force"; then
@@ -5994,7 +6079,8 @@ renew_one_certificate() {
           ;;
       esac
       ;;
-    nginx) :;;
+    # Certbot saves the Webroot directory in the renewal configuration.
+    http-webroot|nginx) :;;
     *) warn "${identifier}: 未知验证方式 ${validation}。"; [[ -z $__result_var ]] || printf -v "$__result_var" '%s' failed; return 1;;
   esac
   if [[ ! -x $CERTBOT_BIN ]]; then
@@ -6114,10 +6200,10 @@ prompt_cloudflare_api_key() {
   while [[ -z $key ]]; do
     if [[ -t 0 ]]; then
       printf 'Cloudflare Global API Key: '
-      read -r -s key || { printf '\n'; return 1; }
+      read -r -s key || { cancel_input; return 1; }
       printf '\n'
     else
-      read -r key || return 1
+      read -r key || { cancel_input; return 1; }
     fi
     [[ -n $key ]] || warn "API Key 不能为空。"
   done
@@ -6177,7 +6263,7 @@ cloudflare_credentials_menu() {
     ui_option 1 "设置 / 替换凭据"
     ui_option 2 "删除凭据"
     ui_footer "返回 TLS 证书"
-    read -r -p "  请选择: " choice || { echo; return; }
+    read -r -p "  请选择: " choice || { cancel_input; return 0; }
     case $choice in
       1) run_menu_action save_cloudflare_credentials; pause;;
       2) run_menu_action delete_cloudflare_credentials; pause;;
@@ -6773,8 +6859,10 @@ install_sing_box_release() {
   arch=$(detect_sing_box_arch) || return 1
   work_dir=$(create_sing_box_work_dir) || { error "无法创建 sing-box 临时目录。"; return 1; }
   SING_BOX_DOWNLOADED_BINARY=""; SING_BOX_DOWNLOADED_PLATFORM=""
+  info "正在从 SagerNet 官方 GitHub Release 下载 sing-box ${version}（${arch}）…"
   if ! download_sing_box_release "$version" "$arch" "$work_dir"; then rm -rf -- "$work_dir"; return 1; fi
   candidate=$SING_BOX_DOWNLOADED_BINARY
+  info "正在校验核心和现有配置…"
   if ! verify_sing_box_binary "$candidate" "$version"; then rm -rf -- "$work_dir"; return 1; fi
   if [[ -f $CONFIG_FILE ]] && ! "$candidate" check -c "$CONFIG_FILE" >/dev/null 2>&1; then
     rm -rf -- "$work_dir"; error "新 sing-box 核心无法通过当前配置检查，未替换旧核心。"; return 1
@@ -6830,9 +6918,18 @@ install_sing_box_release() {
   if ((failed == 0)); then _record_sing_box_install "$version" "$arch" "$SING_BOX_VERIFIED_SHA256" "$SING_BOX_DOWNLOADED_PLATFORM" || failed=1; fi
   if ((failed == 0)); then create_service_definition || failed=1; fi
   if ((failed == 0)); then install_quick_command || failed=1; fi
-  if ((failed == 0)); then service_enable || failed=1; fi
   if ((failed == 0)); then
-    if ((old_active)); then service_restart || failed=1; else service_start || failed=1; fi
+    info "正在启用 sing-box 开机自启…"
+    service_enable || failed=1
+  fi
+  if ((failed == 0)); then
+    if ((old_active)); then
+      info "正在重启 sing-box 服务…"
+      service_restart || failed=1
+    else
+      info "正在启动 sing-box 服务…"
+      service_start || failed=1
+    fi
   fi
   if ((failed == 0)) && ! wait_for_sing_box_service; then failed=1; fi
 
@@ -6858,7 +6955,6 @@ install_sing_box_release() {
   fi
 
   rm -f -- "$backup" "$meta_snapshot" "$config_snapshot" "$service_snapshot"; rm -rf -- "$work_dir"
-  info "已通过 SagerNet 官方 GitHub Release 安装 sing-box ${version}（${arch}）。"
 }
 
 require_sing_box() { refresh_binary_path; sing_box_installed || die "sing-box 尚未安装，请先运行 sbctl install。"; }
@@ -6969,11 +7065,15 @@ install_quick_command() {
 
 install_or_update_sing_box() {
   ensure_dependencies install
-  install_sing_box_release "${1-}" || die "sing-box 官方 Release 安装/更新失败；原核心与服务已保留。"
+  local diagnostic_seq=${SBCTL_DIAGNOSTIC_SEQ:-0}
+  if ! install_sing_box_release "${1-}"; then
+    warn_if_no_diagnostic "$diagnostic_seq" "sing-box 核心安装或更新失败。"
+    return 1
+  fi
   if traffic_is_enabled; then
     traffic_runtime_ensure || warn "sing-box 已安装，但流量统计运行时恢复失败。"
   fi
-  info "sing-box 已就绪：$($SING_BOX_BIN version | sed -n '1p')"
+  info "安装完成，sing-box 服务正在运行：$("$SING_BOX_BIN" version | sed -n '1p')"
 }
 
 show_status() {
@@ -7239,7 +7339,6 @@ _scan_sbctl_residuals() {
 }
 
 _sbctl_remove_all() {
-  heading "删除"
   cat <<'EOF_ERASE'
 
 ⚠ 即将永久删除 sbctl 管理的全部数据：
@@ -7255,10 +7354,11 @@ _sbctl_remove_all() {
 EOF_ERASE
   printf '输入 DELETE 确认：'
   local answer failures=0 residual=0
-  read -r answer || { echo; return 0; }
-  [[ $answer == DELETE ]] || { info "已取消彻底删除。"; return 0; }
+  read -r answer || { cancel_input; return 0; }
+  [[ $answer == DELETE ]] || { info "已取消卸载。"; return 0; }
   uninstall_confirmed=1
   echo
+  ensure_dependencies uninstall
   _uninstall_snapshot_metadata
   cleanup_step "停止并删除流量统计" traffic_remove_all || ((failures+=1))
   cleanup_step "停止自动续期" _remove_renewal_jobs || ((failures+=1))
@@ -7285,7 +7385,7 @@ EOF_ERASE
 }
 
 uninstall_sing_box() {
-  ensure_dependencies uninstall
+  require_root uninstall
   local uninstall_confirmed=0
   _sbctl_remove_all || return $?
   # Clean up Hysteria2 port hopping rules if sing-box was removed
@@ -7324,7 +7424,7 @@ manage_inbound_menu() {
           ui_option 4 "查看 JSON"
         fi
         ui_footer "返回入站列表"
-        read -r -p "  请选择: " choice || { echo; return; }
+        read -r -p "  请选择: " choice || { cancel_input; return 0; }
         case $choice in
           1) run_menu_action print_share "$tag"; pause;;
           2) client_menu "$tag";;
@@ -7344,7 +7444,7 @@ manage_inbound_menu() {
           ui_option 3 "修改入站信息"
           ui_option 4 "查看 JSON"
           ui_footer "返回入站列表"
-          read -r -p "  请选择: " choice || { echo; return; }
+          read -r -p "  请选择: " choice || { cancel_input; return 0; }
           case $choice in
             1) run_menu_action print_share "$tag"; pause;;
             2) client_menu "$tag";;
@@ -7357,7 +7457,7 @@ manage_inbound_menu() {
           ui_option 2 "修改入站信息"
           ui_option 3 "查看 JSON"
           ui_footer "返回入站列表"
-          read -r -p "  请选择: " choice || { echo; return; }
+          read -r -p "  请选择: " choice || { cancel_input; return 0; }
           case $choice in
             1) run_menu_action print_share "$tag"; pause;;
             2) modify_inbound_menu tag;;
@@ -7376,16 +7476,18 @@ inbound_certificate_menu() {
   while inbound_exists "$tag" && jq -e --arg tag "$tag" '.inbounds[]|select(.tag==$tag)|.tls.enabled==true and (.tls.reality.enabled!=true)' "$CONFIG_FILE" >/dev/null; do
     row=$(jq -r --arg tag "$tag" '.inbounds[]|select(.tag==$tag)|[.tls.certificate_path // "未设置",.tls.key_path // "未设置",.tls.server_name // "未设置"]|@tsv' "$CONFIG_FILE")
     IFS=$'\t' read -r cert key sni <<<"$row"
-    ui_page "证书管理 · ${tag}" "主菜单 › 入站管理"
+    ui_page "证书管理 · ${tag}" "主菜单 › 入站管理 › ${tag}"
     ui_field "证书文件" "$cert"
     ui_field "私钥文件" "$key"
     ui_field "SNI" "$sni"
     ui_section "证书操作"
-    ui_option 1 "更换证书"
+    ui_option 1 "更换托管证书"
+    ui_option 2 "使用证书文件"
     ui_footer "返回入站"
-    read -r -p '  请选择: ' choice || { echo; return; }
+    read -r -p '  请选择: ' choice || { cancel_input; return 0; }
     case $choice in
-      1) run_menu_action modify_inbound_certificate "$tag"; pause;;
+      1) run_menu_action modify_inbound_certificate "$tag" managed; pause;;
+      2) run_menu_action modify_inbound_certificate "$tag" files; pause;;
       0) return;; *) warn '无效选项。'; pause;;
     esac
   done
@@ -7399,22 +7501,25 @@ modify_inbound_menu() {
       .inbounds[] | select(.tag==$tag) | [.type, (.up_mbps // 0), (.down_mbps // 0)] | @tsv
     ' "$CONFIG_FILE")
     IFS=$'\t' read -r type up down <<<"$row"
-    ui_page "修改入站信息 · ${current_tag}" "主菜单 › 入站管理"
+    ui_page "修改入站信息 · ${current_tag}" "主菜单 › 入站管理 › ${current_tag}"
     if [[ $type == hysteria2 ]]; then
       ui_field "上行 / 下行" "$(hy2_bandwidth_display "$up") / $(hy2_bandwidth_display "$down")"
     fi
     ui_section "基础设置"
     ui_option 1 "修改入站名称"
     ui_option 2 "修改客户端连接地址"
-    ui_option 6 "修改监听端口"
-    ui_section "安全与传输"
-    ui_option 3 "修改安全方式 / 证书"
+    ui_option 4 "修改监听端口"
+    if protocol_capability "$type" tls; then
+      ui_section "安全"
+      ui_option 3 "修改安全方式 / 证书"
+    fi
     if [[ $type == hysteria2 ]]; then
-      ui_option 4 "端口跳跃"
-      ui_option 5 "修改上下行限速"
+      ui_section "Hysteria2"
+      ui_option 5 "端口跳跃"
+      ui_option 6 "修改上下行限速"
     fi
     ui_footer "返回入站"
-    read -r -p "  请选择: " choice || { echo; return; }
+    read -r -p "  请选择: " choice || { cancel_input; return 0; }
     case $choice in
       1) prompt_value new_tag "新入站名称" "$current_tag" || continue
          if [[ $new_tag == "$current_tag" ]]; then info "名称未更改。"
@@ -7424,10 +7529,13 @@ modify_inbound_menu() {
          fi
          pause;;
       2) run_menu_action modify_inbound_basic "$current_tag" address; pause;;
-      6) run_menu_action modify_inbound_basic "$current_tag" port; pause;;
-      3) run_menu_action modify_inbound_security "$current_tag"; pause;;
-      4) case $type in hysteria2) run_menu_action hy2_hop_configure "$current_tag";; *) warn "无效选项。";; esac; pause;;
-      5) case $type in hysteria2) run_menu_action hy2_modify_bandwidth "$current_tag";; *) warn "无效选项。";; esac; pause;;
+      3)
+        if protocol_capability "$type" tls; then run_menu_action modify_inbound_security "$current_tag"
+        else warn "无效选项。"; fi
+        pause;;
+      4) run_menu_action modify_inbound_basic "$current_tag" port; pause;;
+      5) case $type in hysteria2) run_menu_action hy2_hop_configure "$current_tag";; *) warn "无效选项。";; esac; pause;;
+      6) case $type in hysteria2) run_menu_action hy2_modify_bandwidth "$current_tag";; *) warn "无效选项。";; esac; pause;;
       0) return;;
       *) warn "无效选项。"; pause;;
     esac
@@ -7448,10 +7556,10 @@ inbound_menu() {
     ui_option 3 "全部分享信息"
     ui_option 4 "删除入站"
     ui_footer "返回主菜单"
-    read -r -p "  请选择: " choice || { echo; return; }
+    read -r -p "  请选择: " choice || { cancel_input; return 0; }
     case $choice in
-      1) ui_page "新增入站" "主菜单 › 入站管理"; run_menu_action add_inbound; pause;;
-      2) select_inbound tag && manage_inbound_menu "$tag";;
+      1) run_menu_action add_inbound; pause;;
+      2) if select_inbound tag; then manage_inbound_menu "$tag"; else pause; fi;;
       3) run_menu_action print_all_share; pause;;
       4) run_menu_action delete_inbound; pause;;
       0) return;; *) warn "无效选项。"; pause;;
@@ -7463,7 +7571,7 @@ client_menu() {
   ensure_config  # once at entry
   local tag=$1 choice
   while inbound_exists "$tag"; do
-    ui_page "用户管理 · ${tag}" "主菜单 › 入站管理"
+    ui_page "用户管理 · ${tag}" "主菜单 › 入站管理 › ${tag}"
     list_clients "$tag" --menu
     ui_section "用户操作"
     ui_option 1 "添加用户"
@@ -7471,7 +7579,7 @@ client_menu() {
     ui_option 3 "更换密码"
     ui_option 4 "删除用户"
     ui_footer "返回入站"
-    read -r -p "  请选择: " choice || { echo; return; }
+    read -r -p "  请选择: " choice || { cancel_input; return 0; }
     case $choice in
       1) run_menu_action add_client "$tag"; pause;;
       2) run_menu_action rename_client "$tag"; pause;;
@@ -7485,7 +7593,7 @@ client_menu() {
 domain_rule_detail_menu() {
   local tag=$1 choice template outbound has_binding=0
   while inbound_exists "$tag"; do
-    ui_page "域名分流 · ${tag}" "主菜单 › 出站管理 › 域名分流"
+    ui_page "域名分流 · ${tag}" "主菜单 › 出站管理 › ${tag}"
     ui_section "已应用模板"
     has_binding=0
     while IFS=$'\t' read -r template outbound; do
@@ -7495,17 +7603,17 @@ domain_rule_detail_menu() {
     done < <(list_inbound_template_bindings "$tag")
     ((has_binding)) || printf '  无\n'
     printf '\n'
-    list_domain_rules "$tag" --menu
+    ( list_domain_rules "$tag" --menu ) || warn "无法显示当前域名规则。"
     ui_section "分流操作"
     ui_option 1 "管理模板"
     ui_option 2 "添加规则"
     ui_option 3 "删除规则"
-    ui_footer "返回入站列表"
-    read -r -p '  请选择: ' choice || return
+    ui_footer "返回入站出站管理"
+    read -r -p '  请选择: ' choice || { cancel_input; return 0; }
     case $choice in
       1) inbound_template_manage_menu "$tag";;
-      2) if run_menu_action add_domain_rule "$tag" "" "" "" --prompt; then pause; fi;;
-      3) if run_menu_action delete_domain_rule "$tag" "" "" --direct-only; then pause; fi;;
+      2) run_menu_action add_domain_rule "$tag" "" "" "" --prompt; pause;;
+      3) run_menu_action delete_domain_rule "$tag" "" "" --direct-only; pause;;
       0) return;; *) warn "无效选项。"; pause;;
     esac
   done
@@ -7527,37 +7635,32 @@ domain_rule_inbound_count() {
     [.route.rules[]? | select(sbctl_managed_domain_rule and .inbound==[\$tag])] | length" "$CONFIG_FILE"
 }
 
-domain_rule_menu() {
-  ensure_config
-  local choice tag number
-  local -a tags=()
-  while true; do
-    ui_page "域名分流" "主菜单 › 出站管理"
-    ui_section "选择入站"
-    tags=()
-    while IFS= read -r tag; do [[ -n $tag ]] && tags+=("$tag"); done < <(jq -r '.inbounds[].tag // empty' "$CONFIG_FILE")
-    if ((${#tags[@]} == 0)); then
-      info '没有可选入站。'
-    fi
-    for ((number=0; number<${#tags[@]}; number++)); do
-      tag=${tags[$number]}
-      ui_option "$((number+1))" "$tag"
-      printf '       模板 %s · 域名规则 %s 条\n' "$(domain_rule_inbound_templates "$tag")" "$(domain_rule_inbound_count "$tag")"
-    done
-    ui_section "模板"
-    ui_option "$(( ${#tags[@]} + 1 ))" "管理模板"
+inbound_outbound_detail_menu() {
+  local tag=$1 choice outbound
+  while inbound_exists "$tag"; do
+    ui_page "出站管理 · ${tag}" "主菜单 › 出站管理"
+    ui_section "入站公共策略"
+    outbound=$(current_outbound_for_inbound "$tag")
+    ui_field "默认出站" "$(_outbound_display_name "$outbound")"
+    ui_field "域名规则" "$(domain_rule_inbound_count "$tag") 条"
+    ui_field "模板" "$(domain_rule_inbound_templates "$tag")"
+    ui_section "出站策略操作"
+    ui_option 1 "设置默认出站"
+    ui_option 2 "公共域名分流"
     ui_footer "返回出站管理"
-    read -r -p '  请选择: ' choice || return
+    read -r -p '  请选择: ' choice || { cancel_input; return 0; }
     case $choice in
+      1) run_menu_action assign_outbound "$tag"; pause;;
+      2) domain_rule_detail_menu "$tag";;
       0) return;;
-      ''|*[!0-9]*) warn '无效选项。'; pause;;
-      *)
-        if ((choice == ${#tags[@]} + 1)); then template_library_menu
-        elif ((choice >= 1 && choice <= ${#tags[@]})); then domain_rule_detail_menu "${tags[$((choice-1))]}"
-        else warn '无效选项。'; pause; fi
-        ;;
+      *) warn "无效选项。"; pause;;
     esac
   done
+}
+
+inbound_outbound_menu() {
+  local tag
+  if select_inbound tag; then inbound_outbound_detail_menu "$tag"; else pause; fi
 }
 
 select_inbound_template() {
@@ -7574,7 +7677,7 @@ select_inbound_template() {
 inbound_template_manage_menu() {
   local inbound=$1 choice name outbound
   while inbound_exists "$inbound"; do
-    ui_page "入站模板 · ${inbound}" "主菜单 › 出站管理 › 域名分流"
+    ui_page "入站模板 · ${inbound}" "主菜单 › 出站管理 › ${inbound} › 公共域名分流"
     ui_section "已应用模板"
     while IFS=$'\t' read -r name outbound; do [[ -n $name ]] && printf '  %s → %s\n' "$name" "$outbound"; done \
       < <(list_inbound_template_bindings "$inbound")
@@ -7583,17 +7686,16 @@ inbound_template_manage_menu() {
     ui_option 2 "移除模板"
     ui_option 3 "修改出站"
     ui_footer "返回域名分流"
-    read -r -p '  请选择: ' choice || return
+    read -r -p '  请选择: ' choice || { cancel_input; return 0; }
     case $choice in
-      1) if apply_domain_template_menu "$inbound"; then pause; fi;;
+      1) run_menu_action apply_domain_template_menu "$inbound"; pause;;
       2)
-        select_inbound_template "$inbound" name || continue
+        select_inbound_template "$inbound" name || { pause; continue; }
         confirm "从入站 ${inbound} 移除模板 ${name}？" N || continue
         run_menu_action remove_domain_template "$inbound" "$name"; pause;;
       3)
-        select_inbound_template "$inbound" name || continue
-        select_outbound outbound 1 || continue
-        run_menu_action update_domain_template_outbound "$inbound" "$name" "$outbound"; pause;;
+        select_inbound_template "$inbound" name || { pause; continue; }
+        run_menu_action change_inbound_template_outbound "$inbound" "$name"; pause;;
       0) return;; *) warn '无效选项。'; pause;;
     esac
   done
@@ -7620,7 +7722,7 @@ delete_domain_template_domains_menu() {
   ui_section "$type_label"
   for ((idx=0; idx<${#domains[@]}; idx++)); do ui_option "$((idx+1))" "${domains[$idx]}"; done
   while true; do
-    read -r -p '请选择要删除的域名（支持 1,3,2）: ' selection || return 1
+    read -r -p '请选择要删除的域名（支持 1,3,2）: ' selection || { cancel_input; return 1; }
     selection=$(printf '%s' "$selection" | tr -d '[:space:]'); selected=()
     [[ -n $selection ]] || return 1
     IFS=',' read -r -a tokens <<<"$selection"; valid=1
@@ -7640,13 +7742,13 @@ delete_domain_template_domains_menu() {
   confirm "确认从模板 ${name} 删除这些域名？" N || return 1
   joined=''
   for idx in "${selected[@]}"; do [[ -n $joined ]] && joined+=','; joined+="${domains[$((idx-1))]}"; done
-  run_menu_action delete_domain_template_domains "$name" "$match" "$joined"
+  delete_domain_template_domains "$name" "$match" "$joined"
 }
 
 template_manage_menu() {
   local name=$1 choice type domains match
   while domain_template_exists "$name"; do
-    ui_page "模板 · ${name}" "主菜单 › 出站管理 › 模板库"
+    ui_page "模板 · ${name}" "主菜单 › 出站管理 › 域名模板库"
     ui_section "精确域名"
     jq -r --arg name "$name" '.domainTemplates.templates[]? | select(.name==$name) | .exact[]? // empty | "  "+.' "$META_FILE"
     ui_section "子域名"
@@ -7654,8 +7756,8 @@ template_manage_menu() {
     ui_section "域名操作"
     ui_option 1 "添加域名"
     ui_option 2 "删除域名"
-    ui_footer "返回模板库"
-    read -r -p '  请选择: ' choice || return
+    ui_footer "返回域名模板库"
+    read -r -p '  请选择: ' choice || { cancel_input; return 0; }
     case $choice in
       1)
         choose type "域名类型" "精确域名" "域名及所有子域名" || continue
@@ -7665,35 +7767,34 @@ template_manage_menu() {
       2)
         choose type "域名类型" "精确域名" "域名及所有子域名" || continue
         [[ $type == 1 ]] && match=exact || match=suffix
-        if delete_domain_template_domains_menu "$name" "$match"; then pause; fi;;
+        run_menu_action delete_domain_template_domains_menu "$name" "$match"; pause;;
       0) return;; *) warn '无效选项。'; pause;;
     esac
   done
 }
 
 template_library_menu() {
-  local choice name exact suffix number
-  local -a names=()
+  local choice name exact suffix found
   while true; do
-    ui_page "模板库" "主菜单 › 出站管理 › 域名分流"
-    names=(); number=0
+    ui_page "域名模板库" "主菜单 › 出站管理"
+    ui_section "现有模板"
+    found=0
     while IFS=$'\t' read -r name exact suffix; do
       [[ -n $name ]] || continue
-      names+=("$name"); ((number+=1))
-      ui_option "$number" "$name"
-      printf '       精确域名 %s 个 · 子域名 %s 个\n' "$exact" "$suffix"
+      found=1
+      printf '  %s · 精确域名 %s 个 · 子域名 %s 个\n' "$name" "$exact" "$suffix"
     done < <(list_domain_templates)
-    if ((number == 0)); then printf '  暂无模板。\n'; fi
+    ((found)) || printf '  暂无模板。\n'
     ui_section "模板操作"
-    ui_option "$((number+1))" "新建模板"
-    ui_footer "返回域名分流"
-    read -r -p '  请选择: ' choice || return
+    ui_option 1 "新建模板"
+    ui_option 2 "管理模板"
+    ui_footer "返回出站管理"
+    read -r -p '  请选择: ' choice || { cancel_input; return 0; }
     case $choice in
-      0) return;; ''|*[!0-9]*) warn '无效选项。'; pause;;
-      *)
-        if ((choice == ${#names[@]} + 1)); then run_menu_action create_domain_template; pause
-        elif ((choice >= 1 && choice <= ${#names[@]})); then template_manage_menu "${names[$((choice-1))]}"
-        else warn '无效选项。'; pause; fi;;
+      1) run_menu_action create_domain_template; pause;;
+      2) if select_domain_template name; then template_manage_menu "$name"; else pause; fi;;
+      0) return;;
+      *) warn "无效选项。"; pause;;
     esac
   done
 }
@@ -7702,7 +7803,13 @@ apply_domain_template_menu() {
   local inbound=$1 name outbound
   select_domain_template name || return 1
   select_outbound outbound 1 || return 1
-  run_menu_action apply_domain_template "$inbound" "$name" "$outbound"
+  apply_domain_template "$inbound" "$name" "$outbound"
+}
+
+change_inbound_template_outbound() {
+  local inbound=$1 name=$2 outbound
+  select_outbound outbound 1 || return 1
+  update_domain_template_outbound "$inbound" "$name" "$outbound"
 }
 
 outbound_menu() {
@@ -7712,17 +7819,17 @@ outbound_menu() {
     ui_page "出站管理" "主菜单"
     list_outbound_overview --menu
     ui_section "路由"
-    ui_option 1 "设置入站默认出站"
-    ui_option 2 "域名分流"
+    ui_option 1 "设置入站出站"
+    ui_option 2 "域名模板库"
     ui_section "代理出站"
     ui_option 3 "添加 SOCKS5 / HTTP 出站"
     ui_option 4 "查看出站详情"
     ui_option 5 "删除出站"
     ui_footer "返回主菜单"
-    read -r -p "  请选择: " choice || { echo; return; }
+    read -r -p "  请选择: " choice || { cancel_input; return 0; }
     case $choice in
-      1) run_menu_action assign_outbound; pause;;
-      2) domain_rule_menu;;
+      1) inbound_outbound_menu;;
+      2) template_library_menu;;
       3) run_menu_action add_outbound; pause;;
       4) run_menu_action show_outbound_details; pause;;
       5) run_menu_action delete_outbound; pause;;
@@ -7733,20 +7840,22 @@ outbound_menu() {
 }
 
 certificate_menu() {
-  local choice
+  local choice cf_state
   while true; do
     ui_page "TLS 证书" "主菜单"
     ui_field "托管证书" "$(managed_certificate_count) 张"
-    ui_section "证书"
-    ui_option 1 "Let's Encrypt 签发"
+    if load_cloudflare_credentials 2>/dev/null; then cf_state=已配置; else cf_state=未配置; fi
+    ui_field "Cloudflare" "$(ui_status "$cf_state")"
+    ui_section "签发、导入与查看"
+    ui_option 1 "Let's Encrypt 自动签发"
     ui_option 2 "导入已有证书"
     ui_option 3 "查看托管证书"
     ui_option 4 "删除托管证书"
-    ui_section "DNS 与续期"
+    ui_section "自动续期与凭据"
     ui_option 5 "Cloudflare DNS 凭据"
     ui_option 6 "立即检查并续期"
     ui_footer "返回主菜单"
-    read -r -p "  请选择: " choice || { echo; return; }
+    read -r -p "  请选择: " choice || { cancel_input; return 0; }
     case $choice in
       1) run_menu_action issue_certificate; pause;;
       2) run_menu_action import_certificate; pause;;
@@ -7777,6 +7886,7 @@ service_menu() {
     ui_field "服务状态" "$(ui_status "$svc_summary")"
     ui_field "开机自启" "$(ui_status "$boot_summary")"
     ui_field "sing-box" "$ver_summary"
+    ui_field "TCP BBR" "$(ui_status "$(bbr_state_summary)")"
     ui_section "服务操作"
     case $svc_summary in
       运行中) ui_option 1 "停止服务" ;;
@@ -7788,14 +7898,16 @@ service_menu() {
     ui_section "维护"
     ui_option 4 "查看日志"
     ui_option 5 "安装 / 更新 sing-box"
+    ui_option 6 "BBR 启用 / 关闭"
     ui_footer "返回主菜单"
-    read -r -p "  请选择: " choice || { echo; return; }
+    read -r -p "  请选择: " choice || { cancel_input; return 0; }
     case $choice in
       1) run_menu_action toggle_service_running; pause;;
       2) run_menu_action service_action restart; pause;;
       3) run_menu_action toggle_service_startup; pause;;
       4) run_menu_action service_logs 100; pause;;
       5) run_menu_action install_or_update_sing_box; pause;;
+      6) run_menu_action toggle_bbr; pause;;
       0) return;; *) warn "无效选项。"; pause;;
     esac
   done
@@ -7807,30 +7919,29 @@ show_main_inbounds() {
 }
 
 traffic_menu() {
-  local choice
+  local choice refresh_failed=0
   while true; do
     ui_page "流量信息" "主菜单"
+    if ((refresh_failed)); then warn "流量刷新未完成，请查看当前记录或重试。"; fi
     traffic_show "" "" --menu || true
-    ui_section "统计与额度"
+    ui_section "统计操作"
     ui_option 1 "刷新流量"
-    ui_option 2 "流量限制"
-    ui_section "记录与周期"
-    ui_option 3 "清空指定入站记录"
-    ui_option 4 "清空全部流量记录"
+    ui_option 2 "清空指定入站记录"
+    ui_option 3 "清空全部流量记录"
+    ui_option 4 "设置月度统计起点"
     if traffic_is_enabled; then ui_option 5 "停止流量统计"; else ui_option 5 "开启流量统计"; fi
-    ui_option 6 "设置月度统计起点"
     ui_footer "返回主菜单"
-    read -r -p "  请选择: " choice || { echo; return; }
+    read -r -p "  请选择: " choice || { cancel_input; return 0; }
+    refresh_failed=0
     case $choice in
-      1) info "正在刷新流量…"; run_menu_action traffic_collect;;
-      2) traffic_limit_menu;;
-      3) run_menu_action traffic_clear_tag_records; pause;;
-      4) run_menu_action traffic_clear_all_records; pause;;
+      1) info "正在刷新流量…"; ( traffic_collect ) || refresh_failed=1;;
+      2) run_menu_action traffic_clear_tag_records; pause;;
+      3) run_menu_action traffic_clear_all_records; pause;;
+      4) run_menu_action traffic_period_set; pause;;
       5)
         if traffic_is_enabled; then run_menu_action traffic_disable; else run_menu_action traffic_enable; fi
         pause
         ;;
-      6) run_menu_action traffic_period_set; pause;;
       0) return;;
       *) warn "无效选项。"; pause;;
     esac
@@ -7838,37 +7949,39 @@ traffic_menu() {
 }
 
 traffic_limit_menu() {
-  local choice
+  local choice enabled refresh_failed=0
   while true; do
-    ui_page "月度流量限制" "主菜单 › 流量信息"
+    ui_page "月度流量限制" "主菜单"
+    if ((refresh_failed)); then warn "流量刷新未完成，请查看当前记录或重试。"; fi
     traffic_limits_show --menu || true
     ui_section "额度操作"
+    enabled=0
+    ui_option 1 "刷新流量"
     if traffic_limits_are_enabled; then
-      ui_option 1 "刷新状态"
+      enabled=1
       ui_option 2 "设置 / 修改入站额度"
       ui_option 3 "取消入站额度"
       ui_option 4 "关闭流量限制"
     else
-      ui_option 1 "启用流量限制"
+      ui_option 4 "启用流量限制"
     fi
-    ui_footer "返回流量信息"
-    read -r -p "  请选择: " choice || { echo; return; }
-    if traffic_limits_are_enabled; then
-      case $choice in
-        1) info "正在刷新流量…"; run_menu_action traffic_collect;;
-        2) run_menu_action traffic_limit_set; pause;;
-        3) run_menu_action traffic_limit_remove; pause;;
-        4) run_menu_action traffic_limits_disable; pause;;
-        0) return 0;;
-        *) warn "无效选项。"; pause;;
-      esac
-    else
-      case $choice in
-        1) run_menu_action traffic_limits_enable; pause;;
-        0) return 0;;
-        *) warn "无效选项。"; pause;;
-      esac
-    fi
+    ui_footer "返回主菜单"
+    read -r -p "  请选择: " choice || { cancel_input; return 0; }
+    refresh_failed=0
+    case $choice in
+      1) info "正在刷新流量…"; ( traffic_collect ) || refresh_failed=1;;
+      2)
+        if ((enabled)); then run_menu_action traffic_limit_set; else warn "无效选项。"; fi
+        pause;;
+      3)
+        if ((enabled)); then run_menu_action traffic_limit_remove; else warn "无效选项。"; fi
+        pause;;
+      4)
+        if ((enabled)); then run_menu_action traffic_limits_disable; else run_menu_action traffic_limits_enable; fi
+        pause;;
+      0) return 0;;
+      *) warn "无效选项。"; pause;;
+    esac
   done
 }
 
@@ -7882,18 +7995,20 @@ main_menu() {
     ui_section "代理与路由"
     ui_option 1 "入站管理"
     ui_option 2 "出站管理"
-    ui_section "证书与流量"
+    ui_section "安全与证书"
     ui_option 3 "TLS 证书"
-    ui_option 4 "流量信息"
+    ui_section "流量与配额"
+    ui_option 4 "流量限制"
+    ui_option 5 "流量信息"
     ui_section "系统与运维"
-    ui_option 5 "BBR 启用 / 关闭"
     ui_option 6 "服务管理"
     ui_option 7 "卸载"
     ui_footer "退出"
-    read -r -p "  请选择: " choice || { echo; return; }
+    read -r -p "  请选择: " choice || { cancel_input; return 0; }
     case $choice in
-      1) inbound_menu;; 2) outbound_menu;; 3) certificate_menu;; 4) traffic_menu;;
-      5) run_menu_action toggle_bbr; pause;; 6) service_menu;; 7) clear_screen; run_menu_action uninstall_sing_box; pause;;
+      1) inbound_menu;; 2) outbound_menu;; 3) certificate_menu;; 4) traffic_limit_menu;;
+      5) traffic_menu;; 6) service_menu;;
+      7) ui_page "卸载清理" "主菜单"; run_menu_action uninstall_sing_box; pause;;
       0) return;; *) warn "无效选项。"; pause;;
     esac
   done
