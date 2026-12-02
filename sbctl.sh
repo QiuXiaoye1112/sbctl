@@ -67,6 +67,7 @@ SBCTL_MODULES=(
   "inbound"
   "inbound/clients"
   "outbound"
+  "user-routing"
   "share"
   "traffic"
   "certificate/lifecycle"
