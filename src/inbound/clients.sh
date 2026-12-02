@@ -99,8 +99,14 @@ delete_client() {
   fi
   [[ $assume_yes == 1 ]] || confirm "删除用户 ${name}？" N || return 0
   tmp=$(temp_file)
-  jq --arg tag "$tag" --arg name "$name" --arg field "$field" '(.inbounds[]|select(.tag==$tag)|.users) |= map(select(.[$field]!=$name))' "$CONFIG_FILE" >"$tmp"
-  if ! apply_candidate "$tmp"; then rm -f "$tmp"; return 1; fi
+  jq --arg tag "$tag" --arg name "$name" --arg field "$field" "$(_sbctl_scoped_rule_filter)"'
+    (.inbounds[] | select(.tag==$tag) | .users) |= map(select(.[$field]!=$name)) |
+    if .route.rules then
+      .route.rules |= map(select((.inbound==[$tag] and .auth_user==[$name] and
+        (sbctl_user_default_rule or sbctl_user_domain_rule)) | not))
+    else . end
+  ' "$CONFIG_FILE" >"$tmp" || { rm -f "$tmp"; return 1; }
+  if ! _apply_user_template_identity_change "$tmp" "$tag" "$name" ""; then rm -f "$tmp"; return 1; fi
   rm -f "$tmp"
 }
 
@@ -152,8 +158,14 @@ rename_client() {
   [[ $new == "$old" ]] && { info "名称未更改。"; return 0; }
   client_exists "$tag" "$new" && die "用户名称已存在：$new"
   tmp=$(temp_file)
-  jq --arg tag "$tag" --arg old "$old" --arg new "$new" --arg field "$field" '(.inbounds[]|select(.tag==$tag)|.users[]|select(.[$field]==$old)|.[$field])=$new' "$CONFIG_FILE" >"$tmp"
-  if apply_candidate "$tmp"; then info "用户已重命名：${old} -> ${new}"; else rm -f "$tmp"; return 1; fi
+  jq --arg tag "$tag" --arg old "$old" --arg new "$new" --arg field "$field" "$(_sbctl_scoped_rule_filter)"'
+    (.inbounds[] | select(.tag==$tag) | .users[] | select(.[$field]==$old) | .[$field])=$new |
+    (.route.rules[]? | select(.inbound==[$tag] and .auth_user==[$old] and
+      (sbctl_user_default_rule or sbctl_user_domain_rule)) | .auth_user)=[$new]
+  ' "$CONFIG_FILE" >"$tmp" || { rm -f "$tmp"; return 1; }
+  if _apply_user_template_identity_change "$tmp" "$tag" "$old" "$new"; then
+    info "用户已重命名：${old} -> ${new}"
+  else rm -f "$tmp"; return 1; fi
   rm -f "$tmp"
 }
 

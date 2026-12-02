@@ -237,6 +237,76 @@ domain_rule_inbound_count() {
     [.route.rules[]? | select(sbctl_managed_domain_rule and .inbound==[\$tag])] | length" "$CONFIG_FILE"
 }
 
+inbound_user_outbound_menu() {
+  local inbound=$1 user answer
+  local -a users=()
+  while IFS= read -r -d '' user; do users+=("$user"); done < <(_outbound_user_labels "$inbound")
+  if ((${#users[@]} == 0)); then
+    info "该入站没有可识别的认证用户。"
+    pause
+    return 0
+  fi
+  answer=1
+  if ((${#users[@]} > 1)); then
+    choose answer "选择用户" "${users[@]}" || return 0
+  fi
+  user_outbound_detail_menu "$inbound" "${users[$((answer-1))]}"
+}
+
+user_outbound_detail_menu() {
+  local inbound=$1 user=$2 choice outbound kind match domains
+  while _require_outbound_user "$inbound" "$user"; do
+    ui_page "用户分流 · ${user}" "主菜单 › 出站管理 › ${inbound}"
+    ui_field "默认出站" "$(_outbound_user_default_display "$inbound" "$user")"
+    ui_section "专属域名规则"
+    outbound_user_domain_list "$inbound" "$user"
+    ui_section "分流操作"
+    ui_option 1 "设置默认出站"
+    ui_option 2 "取消独立默认出站"
+    ui_option 3 "管理模板"
+    ui_option 4 "添加域名规则"
+    ui_option 5 "删除域名规则"
+    ui_option 6 "清除用户分流并恢复继承"
+    ui_footer "返回入站出站管理"
+    read -r -p '  请选择: ' choice || { cancel_input; return 0; }
+    case $choice in
+      1)
+        _outbound_user_rules_safe "$CONFIG_FILE" "$inbound" "$user" || { pause; continue; }
+        select_outbound outbound 1 || continue
+        run_menu_action outbound_user_default "$inbound" "$user" "$outbound"; pause;;
+      2) run_menu_action outbound_user_default "$inbound" "$user"; pause;;
+      3) inbound_template_manage_menu "$inbound" "$user";;
+      4)
+        _outbound_user_rules_safe "$CONFIG_FILE" "$inbound" "$user" || { pause; continue; }
+        choose kind "匹配方式" "域名及所有子域名" "仅精确域名" || continue
+        [[ $kind == 1 ]] && match=suffix || match=exact
+        prompt_value domains "域名（多个用英文逗号分隔）" || continue
+        _normalize_domain_list "$domains" >/dev/null || { pause; continue; }
+        select_outbound outbound 1 || continue
+        run_menu_action outbound_user_domain_change add "$inbound" "$user" "$match" "$domains" "$outbound"; pause;;
+      5) user_domain_delete_menu "$inbound" "$user"; pause;;
+      6) run_menu_action outbound_user_restore "$inbound" "$user"; pause;;
+      0) return 0;; *) warn '无效选项。'; pause;;
+    esac
+  done
+  return 0
+}
+
+user_domain_delete_menu() {
+  local inbound=$1 user=$2 choice match domain outbound
+  local -a labels=() matches=() domains=()
+  while IFS=$'\t' read -r match domain outbound _; do
+    labels+=("${domain} (${match} → ${outbound})")
+    matches+=("$match")
+    domains+=("$domain")
+  done < <(_outbound_user_domain_rows "$inbound" "$user" direct)
+  ((${#labels[@]})) || { info "没有可删除的独立域名规则。"; return 0; }
+  choose choice "选择要删除的规则" "${labels[@]}" || return 0
+  confirm "删除 ${labels[$((choice-1))]}？" N || return 0
+  run_menu_action outbound_user_domain_change delete "$inbound" "$user" \
+    "${matches[$((choice-1))]}" "${domains[$((choice-1))]}"
+}
+
 inbound_outbound_detail_menu() {
   local tag=$1 choice outbound
   while inbound_exists "$tag"; do
@@ -249,11 +319,13 @@ inbound_outbound_detail_menu() {
     ui_section "出站策略操作"
     ui_option 1 "设置默认出站"
     ui_option 2 "公共域名分流"
+    ui_option 3 "用户分流"
     ui_footer "返回出站管理"
     read -r -p '  请选择: ' choice || { cancel_input; return 0; }
     case $choice in
       1) run_menu_action assign_outbound "$tag"; pause;;
       2) domain_rule_detail_menu "$tag";;
+      3) inbound_user_outbound_menu "$tag";;
       0) return;;
       *) warn "无效选项。"; pause;;
     esac
@@ -266,23 +338,29 @@ inbound_outbound_menu() {
 }
 
 select_inbound_template() {
-  local inbound=$1 __var=$2 answer template_name template_outbound
+  local inbound=$1 __var=$2 user=${3-} answer template_name template_outbound
   local -a names=()
   while IFS=$'\t' read -r template_name template_outbound; do
     [[ -n $template_name ]] && names+=("$template_name")
-  done < <(list_inbound_template_bindings "$inbound")
-  ((${#names[@]})) || { warn "当前入站还没有应用模板。"; return 1; }
+  done < <(list_inbound_template_bindings "$inbound" "$user")
+  ((${#names[@]})) || { warn "还没有应用模板。"; return 1; }
   choose answer "选择模板" "${names[@]}" || return 1
   printf -v "$__var" '%s' "${names[$((answer-1))]}"
 }
 
 inbound_template_manage_menu() {
-  local inbound=$1 choice name outbound
+  local inbound=$1 user=${2-} choice name outbound scope bindings label="入站"
+  scope=$inbound
+  if [[ -n $user ]]; then scope+=" / $user"; label="用户"; fi
   while inbound_exists "$inbound"; do
-    ui_page "入站模板 · ${inbound}" "主菜单 › 出站管理 › ${inbound} › 公共域名分流"
+    ui_page "${label}模板 · ${scope}" "主菜单 › 出站管理 › ${inbound}"
     ui_section "已应用模板"
-    while IFS=$'\t' read -r name outbound; do [[ -n $name ]] && printf '  %s → %s\n' "$name" "$outbound"; done \
-      < <(list_inbound_template_bindings "$inbound")
+    bindings=$(list_inbound_template_bindings "$inbound" "$user") || return 1
+    if [[ -n $bindings ]]; then
+      while IFS=$'\t' read -r name outbound; do printf '  %s → %s\n' "$name" "$outbound"; done <<<"$bindings"
+    else
+      printf '  无\n'
+    fi
     ui_section "模板操作"
     ui_option 1 "添加模板"
     ui_option 2 "移除模板"
@@ -290,14 +368,14 @@ inbound_template_manage_menu() {
     ui_footer "返回域名分流"
     read -r -p '  请选择: ' choice || { cancel_input; return 0; }
     case $choice in
-      1) run_menu_action apply_domain_template_menu "$inbound"; pause;;
+      1) run_menu_action apply_domain_template_menu "$inbound" "$user"; pause;;
       2)
-        select_inbound_template "$inbound" name || { pause; continue; }
-        confirm "从入站 ${inbound} 移除模板 ${name}？" N || continue
-        run_menu_action remove_domain_template "$inbound" "$name"; pause;;
+        select_inbound_template "$inbound" name "$user" || { pause; continue; }
+        confirm "从 ${scope} 移除模板 ${name}？" N || continue
+        run_menu_action remove_domain_template "$inbound" "$name" "$user"; pause;;
       3)
-        select_inbound_template "$inbound" name || { pause; continue; }
-        run_menu_action change_inbound_template_outbound "$inbound" "$name"; pause;;
+        select_inbound_template "$inbound" name "$user" || { pause; continue; }
+        run_menu_action change_inbound_template_outbound "$inbound" "$name" "$user"; pause;;
       0) return;; *) warn '无效选项。'; pause;;
     esac
   done
@@ -402,16 +480,17 @@ template_library_menu() {
 }
 
 apply_domain_template_menu() {
-  local inbound=$1 name outbound
+  local inbound=$1 user=${2-} name outbound
   select_domain_template name || return 1
+  [[ -z $user ]] || _outbound_user_rules_safe "$CONFIG_FILE" "$inbound" "$user" || return 1
   select_outbound outbound 1 || return 1
-  apply_domain_template "$inbound" "$name" "$outbound"
+  apply_domain_template "$inbound" "$name" "$outbound" "$user"
 }
 
 change_inbound_template_outbound() {
-  local inbound=$1 name=$2 outbound
+  local inbound=$1 name=$2 user=${3-} outbound
   select_outbound outbound 1 || return 1
-  update_domain_template_outbound "$inbound" "$name" "$outbound"
+  update_domain_template_outbound "$inbound" "$name" "$outbound" "$user"
 }
 
 outbound_menu() {
@@ -652,6 +731,13 @@ sbctl - sing-box Linux 管理器
   sbctl outbound rule list [入站]
   sbctl outbound rule add <入站> <suffix|exact> <域名[,域名...]> <出站>
   sbctl outbound rule delete [入站] [suffix|exact] [域名]
+  sbctl outbound user list <入站>
+  sbctl outbound user set <入站> <用户> <出站>
+  sbctl outbound user unset <入站> <用户>
+  sbctl outbound user rule list <入站> <用户>
+  sbctl outbound user rule add <入站> <用户> <suffix|exact> <域名[,域名...]> <出站>
+  sbctl outbound user rule delete <入站> <用户> <suffix|exact> <域名[,域名...]>
+  sbctl outbound user restore <入站> <用户> [--yes]
 
   sbctl client list [标签]
   sbctl client add [标签]
@@ -752,6 +838,23 @@ dispatch() {
             add) add_domain_rule "${3-}" "${4-}" "${5-}" "${6-}";;
             delete|remove) delete_domain_rule "${3-}" "${4-}" "${5-}";;
             *) die "未知 outbound rule 子命令：${2}";;
+          esac
+          ;;
+        user)
+          case ${2:-list} in
+            list) outbound_user_list "${3-}";;
+            set) outbound_user_default "${3-}" "${4-}" "${5:?请提供出站标签}";;
+            unset) outbound_user_default "${3-}" "${4-}";;
+            rule)
+              case ${3:-list} in
+                list) outbound_user_domain_list "${4-}" "${5-}";;
+                add) outbound_user_domain_change add "${4-}" "${5-}" "${6-}" "${7-}" "${8-}";;
+                delete|remove) outbound_user_domain_change delete "${4-}" "${5-}" "${6-}" "${7-}";;
+                *) die "未知 outbound user rule 子命令：${3}";;
+              esac
+              ;;
+            restore) outbound_user_restore "${3-}" "${4-}" "${5-}";;
+            *) die "未知 outbound user 子命令：${2}";;
           esac
           ;;
         *) die "未知 outbound 子命令：${1}";;

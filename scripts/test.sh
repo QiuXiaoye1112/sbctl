@@ -29,6 +29,7 @@ bash tests/integration/restore-safety.sh
 bash tests/integration/backup-ownership.sh
 bash tests/legacy-config.sh
 bash tests/integration/domain-templates.sh
+bash tests/integration/user-routing.sh
 bash tests/sing-box-install.sh
 bash tests/outbound.sh
 bash tests/outbound-domain.sh

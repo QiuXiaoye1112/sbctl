@@ -22,6 +22,7 @@ BBR 是主机全局开关，sbctl 与 xrayctl 都读取内核当前状态，也�
 - REALITY 与证书 TLS
 - 用户新增、重命名、删除和凭据轮换
 - SOCKS5 / HTTP / 本地地址出站与入站绑定
+- 按认证用户设置默认出站、域名分流和模板
 - 按入站累计流量、可自定义月度统计起点，并只保留当前展示周期
 - 配置候选校验、事务应用和失败回滚
 - Let's Encrypt 域名证书、公网 IP 证书、证书导入
@@ -95,6 +96,13 @@ sbctl outbound delete OUTBOUND
 sbctl outbound rule list [TAG]
 sbctl outbound rule add TAG suffix openai.com OUTBOUND
 sbctl outbound rule delete [TAG]
+sbctl outbound user list TAG
+sbctl outbound user set TAG USER OUTBOUND
+sbctl outbound user unset TAG USER
+sbctl outbound user rule list TAG USER
+sbctl outbound user rule add TAG USER suffix openai.com OUTBOUND
+sbctl outbound user rule delete TAG USER suffix openai.com
+sbctl outbound user restore TAG USER --yes
 
 sbctl client list TAG
 sbctl client add TAG
@@ -119,6 +127,12 @@ sbctl backup
 sbctl restore /path/to/backup.tar.gz
 
 ```
+
+## 用户分流
+
+打开「出站管理 → 设置入站出站 → 选择入站 → 用户分流」，选择一个认证用户后，可指定默认出站、添加精确域名或后缀规则、绑定域名模板。支持 AnyTLS、Hysteria2 以及启用了认证的 SOCKS5、HTTP 和 Mixed 入站。同名用户在不同入站里可以使用不同的出站。
+
+分流依次匹配用户域名规则、入站公共域名规则、用户默认出站、入站默认出站。域名规则优先匹配精确域名，其次匹配更具体的后缀。`unset` 仅取消用户默认出站，`restore` 会清除该用户的默认出站、专属域名规则和模板绑定。模板库中的域名变更会同步到绑定的入站和用户。若自定义终止路由可能与用户规则冲突，sbctl 会提示先检查现有路由配置。
 
 ## 流量统计
 
@@ -304,7 +318,8 @@ src/protocols.sh                 普通协议 capability 与 JSON builder
 src/hysteria2.sh                 Hysteria2 builder、端口跳跃与 nft/iptables
 src/inbound.sh                   入站生命周期
 src/inbound/clients.sh           入站用户 CRUD
-src/outbound.sh                  出站与路由绑定
+src/outbound.sh                  出站、公共路由和域名模板
+src/user-routing.sh              用户出站与专属域名路由
 src/share.sh                     分享 URI / 客户端 JSON（只读）
 src/traffic.sh                   按入站流量计数、可自定义月度展示周期、月度额度与采集任务
 src/service.sh                   服务管理、BBR 与资源归属辅助
