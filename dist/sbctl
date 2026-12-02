@@ -6,7 +6,7 @@ set -Eeuo pipefail
 IFS=$'\n\t'
 
 readonly SBCTL_VERSION="0.5.0"
-readonly SBCTL_BUILD_COMMIT="d6a8896b69cf"
+readonly SBCTL_BUILD_COMMIT="565b3f240a10"
 readonly PROJECT_REPO="QiuXiaoye1112/sbctl"
 readonly SCRIPT_DOWNLOAD_URL="${SBCTL_SCRIPT_URL:-https://github.com/${PROJECT_REPO}/raw/refs/heads/main/dist/sbctl}"
 readonly SING_BOX_MIN_VERSION="1.12.0"
@@ -2579,8 +2579,14 @@ delete_client() {
   fi
   [[ $assume_yes == 1 ]] || confirm "删除用户 ${name}？" N || return 0
   tmp=$(temp_file)
-  jq --arg tag "$tag" --arg name "$name" --arg field "$field" '(.inbounds[]|select(.tag==$tag)|.users) |= map(select(.[$field]!=$name))' "$CONFIG_FILE" >"$tmp"
-  if ! apply_candidate "$tmp"; then rm -f "$tmp"; return 1; fi
+  jq --arg tag "$tag" --arg name "$name" --arg field "$field" "$(_sbctl_scoped_rule_filter)"'
+    (.inbounds[] | select(.tag==$tag) | .users) |= map(select(.[$field]!=$name)) |
+    if .route.rules then
+      .route.rules |= map(select((.inbound==[$tag] and .auth_user==[$name] and
+        (sbctl_user_default_rule or sbctl_user_domain_rule)) | not))
+    else . end
+  ' "$CONFIG_FILE" >"$tmp" || { rm -f "$tmp"; return 1; }
+  if ! _apply_user_template_identity_change "$tmp" "$tag" "$name" ""; then rm -f "$tmp"; return 1; fi
   rm -f "$tmp"
 }
 
@@ -2632,8 +2638,14 @@ rename_client() {
   [[ $new == "$old" ]] && { info "名称未更改。"; return 0; }
   client_exists "$tag" "$new" && die "用户名称已存在：$new"
   tmp=$(temp_file)
-  jq --arg tag "$tag" --arg old "$old" --arg new "$new" --arg field "$field" '(.inbounds[]|select(.tag==$tag)|.users[]|select(.[$field]==$old)|.[$field])=$new' "$CONFIG_FILE" >"$tmp"
-  if apply_candidate "$tmp"; then info "用户已重命名：${old} -> ${new}"; else rm -f "$tmp"; return 1; fi
+  jq --arg tag "$tag" --arg old "$old" --arg new "$new" --arg field "$field" "$(_sbctl_scoped_rule_filter)"'
+    (.inbounds[] | select(.tag==$tag) | .users[] | select(.[$field]==$old) | .[$field])=$new |
+    (.route.rules[]? | select(.inbound==[$tag] and .auth_user==[$old] and
+      (sbctl_user_default_rule or sbctl_user_domain_rule)) | .auth_user)=[$new]
+  ' "$CONFIG_FILE" >"$tmp" || { rm -f "$tmp"; return 1; }
+  if _apply_user_template_identity_change "$tmp" "$tag" "$old" "$new"; then
+    info "用户已重命名：${old} -> ${new}"
+  else rm -f "$tmp"; return 1; fi
   rm -f "$tmp"
 }
 
@@ -2890,7 +2902,8 @@ current_outbound_for_inbound() {
       select(.action=="route" and (.inbound // [])==[$inbound] and
         ((keys_unsorted | sort) == (["action","inbound","outbound"] | sort))) |
       .outbound][0] // empty' "$CONFIG_FILE")
-  if [[ -n $selected ]]; then printf '%s' "$selected"; else jq -r '.route.final // "direct"' "$CONFIG_FILE"; fi
+  if [[ -n $selected ]]; then printf '%s' "$selected"
+  else jq -r '(.route.final | select(.!=null and .!="")) // .outbounds[0].tag // "direct"' "$CONFIG_FILE"; fi
 }
 
 _sbctl_managed_domain_rule_filter() {
@@ -2930,11 +2943,44 @@ def sbctl_canonical_default_rule:
 JQ
 }
 
-_sbctl_domain_rule_insert_filter() {
+_sbctl_scoped_rule_filter() {
+  _sbctl_managed_domain_rule_filter
+  _sbctl_canonical_default_rule_filter
   cat <<'JQ'
-def sbctl_inbound_domain_rule($inbound):
-  sbctl_managed_domain_rule and .inbound==[$inbound];
+def sbctl_user_scope:
+  (.auth_user | type)=="array" and (.auth_user | length)==1 and
+  (.auth_user[0] | type)=="string" and .auth_user[0]!="";
 
+def sbctl_user_domain_rule:
+  sbctl_user_scope and (del(.auth_user) | sbctl_managed_domain_rule);
+
+def sbctl_user_default_rule:
+  sbctl_user_scope and (del(.auth_user) | sbctl_canonical_default_rule);
+
+def sbctl_scoped_domain($inbound; $user):
+  .inbound==[$inbound] and
+  (if $user=="" then sbctl_managed_domain_rule
+   else .auth_user==[$user] and sbctl_user_domain_rule end);
+
+def sbctl_rule_identity($inbound; $user):
+  {inbound:[$inbound]} + (if $user=="" then {} else {auth_user:[$user]} end);
+
+def sbctl_rule_key:
+  if has("domain_suffix") then "suffix:"+.domain_suffix[0]
+  elif has("domain") then "exact:"+.domain[0]
+  else "" end;
+
+def sbctl_template_scope($inbound; $user):
+  .inbound==$inbound and (.user // "")==$user;
+
+def sbctl_template_record($inbound; $user):
+  {inbound:$inbound} + (if $user=="" then {} else {user:$user} end);
+JQ
+}
+
+_sbctl_domain_rule_insert_filter() {
+  _sbctl_scoped_rule_filter
+  cat <<'JQ'
 def sbctl_inbound_default_rule($inbound):
   sbctl_canonical_default_rule and .inbound==[$inbound];
 
@@ -2946,25 +2992,28 @@ def sbctl_suffix_is_broader($domain):
   ($rule_depth < $domain_depth or
     ($rule_depth == $domain_depth and $rule_length < $domain_length));
 
-def sbctl_domain_insert_index($rules; $inbound; $match; $domain):
+def sbctl_domain_insert_index($rules; $inbound; $match; $domain; $user):
   (if $match=="exact" then
      ([$rules | to_entries[] as $entry |
-       select(($entry.value | sbctl_inbound_domain_rule($inbound)) and
+       select(($entry.value | sbctl_scoped_domain($inbound; $user)) and
          ($entry.value | has("domain_suffix"))) | $entry.key][0] // null)
    else
      ([$rules | to_entries[] as $entry |
-       select(($entry.value | sbctl_inbound_domain_rule($inbound)) and
+       select(($entry.value | sbctl_scoped_domain($inbound; $user)) and
          ($entry.value | has("domain_suffix")) and
          ($entry.value | sbctl_suffix_is_broader($domain))) | $entry.key][0] // null)
    end) as $priority_index |
   if $priority_index != null then $priority_index
   else
     ([$rules | to_entries[] as $entry |
-      select($entry.value | sbctl_inbound_default_rule($inbound)) | $entry.key][0] // null) as $default_index |
+      select($entry.value |
+        sbctl_inbound_default_rule($inbound) or
+        (.inbound==[$inbound] and sbctl_user_default_rule and ($user=="" or .auth_user==[$user])) or
+        ($user!="" and sbctl_scoped_domain($inbound; ""))) | $entry.key][0] // null) as $default_index |
     if $default_index != null then $default_index
     else
       ([$rules | to_entries[] as $entry |
-        select($entry.value | sbctl_inbound_domain_rule($inbound)) | $entry.key] | last) as $last_domain_index |
+        select($entry.value | sbctl_scoped_domain($inbound; $user)) | $entry.key] | last) as $last_domain_index |
       if $last_domain_index == null then null else ($last_domain_index + 1) end
     end
   end;
@@ -2974,6 +3023,12 @@ def sbctl_insert_rule($rules; $index; $new_rule):
   else
     $rules[:$index] + [$new_rule] + $rules[$index:]
   end;
+
+def sbctl_insert_domain($rules; $inbound; $user; $match; $domain; $outbound):
+  sbctl_insert_rule($rules; sbctl_domain_insert_index($rules; $inbound; $match; $domain; $user);
+    (sbctl_rule_identity($inbound; $user) +
+     (if $match=="suffix" then {domain_suffix:[$domain]} else {domain:[$domain]} end) +
+     {action:"route",outbound:$outbound}));
 JQ
 }
 
@@ -3087,32 +3142,32 @@ _meta_template_domains_delete() {
 }
 
 _meta_template_bind() {
-  local current=$1 candidate=$2 inbound=$3 name=$4 outbound=$5
-  jq --arg inbound "$inbound" --arg name "$name" --arg outbound "$outbound" '
+  local current=$1 candidate=$2 inbound=$3 name=$4 outbound=$5 user=${6-}
+  jq --arg inbound "$inbound" --arg name "$name" --arg outbound "$outbound" --arg user "$user" "$(_sbctl_scoped_rule_filter)"'
     .domainTemplates=(.domainTemplates // {templates:[],bindings:[]}) |
     if any(.domainTemplates.templates[]?; .name==$name) then
       .domainTemplates.bindings=(
-        [.domainTemplates.bindings[]? | select(.inbound!=$inbound or .template!=$name)] +
-        [{inbound:$inbound,template:$name,outbound:$outbound}])
+        [.domainTemplates.bindings[]? | select((sbctl_template_scope($inbound; $user) and .template==$name) | not)] +
+        [sbctl_template_record($inbound; $user) + {template:$name,outbound:$outbound}])
     else error("template not found") end
   ' "$current" >"$candidate"
 }
 
 _meta_template_unbind() {
-  local current=$1 candidate=$2 inbound=$3 name=$4
-  jq --arg inbound "$inbound" --arg name "$name" '
+  local current=$1 candidate=$2 inbound=$3 name=$4 user=${5-}
+  jq --arg inbound "$inbound" --arg name "$name" --arg user "$user" "$(_sbctl_scoped_rule_filter)"'
     .domainTemplates=(.domainTemplates // {templates:[],bindings:[]}) |
     .domainTemplates.bindings=[.domainTemplates.bindings[]? |
-      select(.inbound!=$inbound or .template!=$name)]
+      select((sbctl_template_scope($inbound; $user) and .template==$name) | not)]
   ' "$current" >"$candidate"
 }
 
 _meta_template_set_outbound() {
-  local current=$1 candidate=$2 inbound=$3 name=$4 outbound=$5
-  jq --arg inbound "$inbound" --arg name "$name" --arg outbound "$outbound" '
-    if any(.domainTemplates.bindings[]?; .inbound==$inbound and .template==$name) then
+  local current=$1 candidate=$2 inbound=$3 name=$4 outbound=$5 user=${6-}
+  jq --arg inbound "$inbound" --arg name "$name" --arg outbound "$outbound" --arg user "$user" "$(_sbctl_scoped_rule_filter)"'
+    if any(.domainTemplates.bindings[]?; sbctl_template_scope($inbound; $user) and .template==$name) then
       .domainTemplates.bindings |= map(
-        if .inbound==$inbound and .template==$name then .outbound=$outbound else . end)
+        if sbctl_template_scope($inbound; $user) and .template==$name then .outbound=$outbound else . end)
     else error("binding not found") end
   ' "$current" >"$candidate"
 }
@@ -3130,16 +3185,16 @@ domain_template_exists() {
 
 list_inbound_template_bindings() {
   [[ -f $META_FILE ]] || return 0
-  jq -r --arg inbound "$1" '.domainTemplates.bindings[]? |
-    select(.inbound==$inbound) | [.template,.outbound] | @tsv' "$META_FILE"
+  jq -r --arg inbound "$1" --arg user "${2-}" "$(_sbctl_scoped_rule_filter)"'
+    .domainTemplates.bindings[]? | select(sbctl_template_scope($inbound; $user)) | [.template,.outbound] | @tsv' "$META_FILE"
 }
 
 # Later bindings win when multiple templates contain the same domain.
 _inbound_desired_template_entries() {
-  local __var=$1 metadata=$2 inbound=$3 result
-  result=$(jq -c --arg inbound "$inbound" '
+  local __var=$1 metadata=$2 inbound=$3 result user=${4-}
+  result=$(jq -c --arg inbound "$inbound" --arg user "$user" "$(_sbctl_scoped_rule_filter)"'
     .domainTemplates as $templates |
-    [$templates.bindings[]? | select(.inbound==$inbound)] as $bindings |
+    [$templates.bindings[]? | select(sbctl_template_scope($inbound; $user))] as $bindings |
     reduce (
       $bindings[] as $binding |
       ($templates.templates[]? | select(.name==$binding.template)) as $template |
@@ -3153,105 +3208,97 @@ _inbound_desired_template_entries() {
 }
 
 _sbctl_reconcile_template_filter() {
-  _sbctl_managed_domain_rule_filter
+  _sbctl_scoped_rule_filter
   cat <<'JQ'
-def sbctl_rule_key:
-  if has("domain_suffix") then "suffix:"+.domain_suffix[0]
-  elif has("domain") then "exact:"+.domain[0]
-  else "" end;
 ($desired | map({key:.key,value:.}) | from_entries) as $desired_map |
 .route=(.route // {}) |
 .route.rules=[(.route.rules // [])[]? |
-  (sbctl_rule_key) as $key |
-  if (sbctl_managed_domain_rule and .inbound==[$inbound] and (($owned | index($key)) != null)) then
-    if $desired_map[$key] != null then
-      .outbound=$desired_map[$key].outbound
+  if sbctl_scoped_domain($inbound; $user) then
+    sbctl_rule_key as $key |
+    if ($owned | index($key)) == null then .
+    elif $desired_map[$key] != null then .outbound=$desired_map[$key].outbound
     else empty end
   else . end]
 JQ
 }
 
-_sbctl_missing_template_filter() {
-  _sbctl_managed_domain_rule_filter
-  cat <<'JQ'
-def sbctl_rule_key:
-  if has("domain_suffix") then "suffix:"+.domain_suffix[0]
-  elif has("domain") then "exact:"+.domain[0]
-  else "" end;
-([.route.rules[]? | select(sbctl_managed_domain_rule and .inbound==[$inbound]) | sbctl_rule_key]) as $present |
-[$desired[] | select(.key as $key | ($present | index($key)) == null)]
-JQ
-}
-
 _sbctl_insert_template_filter() {
-  _sbctl_managed_domain_rule_filter
-  _sbctl_canonical_default_rule_filter
   _sbctl_domain_rule_insert_filter
   cat <<'JQ'
-def insert_template_rule($rules; $entry):
-  ($rules | sbctl_domain_insert_index($rules; $inbound; $entry.match; $entry.domain)) as $index |
-  sbctl_insert_rule($rules; $index;
-    ({inbound:[$inbound]} +
-     (if $entry.match=="suffix" then {domain_suffix:[$entry.domain]} else {domain:[$entry.domain]} end) +
-     {action:"route",outbound:$entry.outbound}));
-.route=(.route // {}) |
-(.route.rules // []) as $rules |
-.route.rules=(reduce $additions[] as $entry ($rules; insert_template_rule(.; $entry)))
+.route.rules=(reduce $additions[] as $entry (.route.rules;
+  sbctl_insert_domain(.; $inbound; $user; $entry.match; $entry.domain; $entry.outbound)))
 JQ
 }
 
 _rebuild_inbound_template_config() {
-  local __var=$1 base=$2 inbound=$3 metadata=$4 desired owned reconciled missing present new_owned metadata_next candidate
-  _inbound_desired_template_entries desired "$metadata" "$inbound" || return 1
-  owned=$(jq -c --arg inbound "$inbound" '[.domainTemplates.managed[]? |
-    select(.inbound==$inbound) | .match+":"+.domain]' "$metadata") || return 1
+  local __var=$1 base=$2 inbound=$3 metadata=$4 user=${5-}
+  local desired owned reconciled missing present new_owned metadata_next candidate
+  _inbound_desired_template_entries desired "$metadata" "$inbound" "$user" || return 1
+  owned=$(jq -c --arg inbound "$inbound" --arg user "$user" "$(_sbctl_scoped_rule_filter)"'
+    [.domainTemplates.managed[]? | select(sbctl_template_scope($inbound; $user)) | .match+":"+.domain]
+  ' "$metadata") || return 1
   reconciled=$(temp_file)
-  jq --arg inbound "$inbound" --argjson desired "$desired" --argjson owned "$owned" \
+  jq --arg inbound "$inbound" --arg user "$user" --argjson desired "$desired" --argjson owned "$owned" \
     "$(_sbctl_reconcile_template_filter)" "$base" >"$reconciled" || { rm -f "$reconciled"; return 1; }
 
-  missing=$(jq -c --arg inbound "$inbound" --argjson desired "$desired" \
-    "$(_sbctl_missing_template_filter)" "$reconciled") || { rm -f "$reconciled"; return 1; }
-
-  present=$(jq -c --arg inbound "$inbound" "$(_sbctl_managed_domain_rule_filter)
-    def rule_key: if has(\"domain_suffix\") then \"suffix:\"+.domain_suffix[0] else \"exact:\"+.domain[0] end;
-    [.route.rules[]? | select(sbctl_managed_domain_rule and .inbound==[\$inbound]) | rule_key]
-  " "$reconciled") || { rm -f "$reconciled"; return 1; }
-  new_owned=$(jq -nc --arg inbound "$inbound" --argjson desired "$desired" --argjson owned "$owned" --argjson present "$present" '
+  present=$(jq -c --arg inbound "$inbound" --arg user "$user" "$(_sbctl_scoped_rule_filter)"'
+    [.route.rules[]? | select(sbctl_scoped_domain($inbound; $user)) | sbctl_rule_key]
+  ' "$reconciled") || { rm -f "$reconciled"; return 1; }
+  missing=$(jq -nc --argjson desired "$desired" --argjson present "$present" '
+    [$desired[] | select(.key as $key | ($present | index($key)) == null)]
+  ') || { rm -f "$reconciled"; return 1; }
+  new_owned=$(jq -nc --arg inbound "$inbound" --arg user "$user" --argjson desired "$desired" \
+    --argjson owned "$owned" --argjson present "$present" "$(_sbctl_scoped_rule_filter)"'
     [$desired[] | . as $entry |
       select(($owned | index($entry.key)) != null or ($present | index($entry.key)) == null) |
-      {inbound:$inbound,match:$entry.match,domain:$entry.domain}]') || { rm -f "$reconciled"; return 1; }
-  metadata_next=$(temp_file)
-  jq --arg inbound "$inbound" --argjson managed "$new_owned" '
-    .domainTemplates.managed=([.domainTemplates.managed[]? | select(.inbound!=$inbound)] + $managed)
-  ' "$metadata" >"$metadata_next" || { rm -f "$reconciled" "$metadata_next"; return 1; }
-  mv -f "$metadata_next" "$metadata"
+      sbctl_template_record($inbound; $user) + {match:$entry.match,domain:$entry.domain}]
+  ') || { rm -f "$reconciled"; return 1; }
 
-  if [[ $missing == '[]' ]]; then
-    printf -v "$__var" '%s' "$reconciled"
-    return 0
+  if [[ $missing != '[]' ]]; then
+    if [[ -n $user ]] && ! _outbound_user_rules_safe "$reconciled" "$inbound" "$user"; then
+      rm -f "$reconciled"
+      return 1
+    fi
+    candidate=$(temp_file)
+    jq --arg inbound "$inbound" --arg user "$user" --argjson additions "$missing" \
+      "$(_sbctl_insert_template_filter)" "$reconciled" >"$candidate" || { rm -f "$reconciled" "$candidate"; return 1; }
+    rm -f "$reconciled"
+    reconciled=$candidate
   fi
 
-  candidate=$(temp_file)
-  jq --arg inbound "$inbound" --argjson additions "$missing" \
-    "$(_sbctl_insert_template_filter)" "$reconciled" >"$candidate" || { rm -f "$reconciled" "$candidate"; return 1; }
-  rm -f "$reconciled"
-  printf -v "$__var" '%s' "$candidate"
+  metadata_next=$(temp_file)
+  jq --arg inbound "$inbound" --arg user "$user" --argjson managed "$new_owned" "$(_sbctl_scoped_rule_filter)"'
+    .domainTemplates.managed=([.domainTemplates.managed[]? |
+      select(sbctl_template_scope($inbound; $user) | not)] + $managed)
+  ' "$metadata" >"$metadata_next" || { rm -f "$reconciled" "$metadata_next"; return 1; }
+  mv -f "$metadata_next" "$metadata" || { rm -f "$reconciled" "$metadata_next"; return 1; }
+  printf -v "$__var" '%s' "$reconciled"
 }
 
 _rebuild_template_bound_inbounds_config() {
-  local __var=$1 metadata=$2 name=$3 current next inbound
+  local __var=$1 metadata=$2 name=$3 scopes
+  scopes=$(jq -c --arg name "$name" '
+    [.domainTemplates.bindings[]? | select(.template==$name) | {inbound,user}] | unique[]
+  ' "$metadata") || return 1
+  _rebuild_template_scopes_config "$__var" "$CONFIG_FILE" "$metadata" "$scopes"
+}
+
+_rebuild_template_scopes_config() {
+  local __var=$1 base=$2 metadata=$3 scopes=$4 current next record inbound user
   current=$(temp_file)
-  cp "$CONFIG_FILE" "$current"
-  while IFS= read -r inbound; do
-    [[ -n $inbound ]] || continue
-    if ! _rebuild_inbound_template_config next "$current" "$inbound" "$metadata"; then
+  cp "$base" "$current" || { rm -f "$current"; return 1; }
+  while IFS= read -r record; do
+    [[ -n $record ]] || continue
+    inbound=$(jq -r '.inbound' <<<"$record")
+    IFS= read -r -d '' user < <(jq -j '(.user // ""), "\u0000"' <<<"$record") ||
+      { rm -f "$current"; return 1; }
+    if ! _rebuild_inbound_template_config next "$current" "$inbound" "$metadata" "$user"; then
       rm -f "$current"
       return 1
     fi
     rm -f "$current"
     current=$next
-  done < <(jq -r --arg name "$name" '.domainTemplates.bindings[]? |
-    select(.template==$name) | .inbound' "$metadata")
+  done <<<"$scopes"
   printf -v "$__var" '%s' "$current"
 }
 
@@ -3279,14 +3326,15 @@ create_domain_template() {
 
 apply_domain_template() {
   ensure_dependencies outbound-template-apply; require_supported_core; ensure_config; init_meta
-  local inbound=$1 name=$2 outbound=$3 metadata_candidate config_candidate
+  local inbound=$1 name=$2 outbound=$3 user=${4-} metadata_candidate config_candidate
   inbound_exists "$inbound" || die "找不到入站：$inbound"
+  [[ -z $user ]] || _require_outbound_user "$inbound" "$user" || return 1
   domain_template_exists "$name" || die "找不到模板：$name"
-  [[ $outbound == direct ]] || outbound_exists "$outbound" || die "找不到出站：$outbound"
+  outbound_exists "$outbound" || die "找不到出站：$outbound"
   metadata_candidate=$(temp_file)
-  _meta_template_bind "$META_FILE" "$metadata_candidate" "$inbound" "$name" "$outbound" || { rm -f "$metadata_candidate"; return 1; }
-  _rebuild_inbound_template_config config_candidate "$CONFIG_FILE" "$inbound" "$metadata_candidate" || { rm -f "$metadata_candidate"; return 1; }
-  _commit_template_change "$config_candidate" "$metadata_candidate" "模板 ${name} 已应用到入站 ${inbound}（出站：${outbound}）。"
+  _meta_template_bind "$META_FILE" "$metadata_candidate" "$inbound" "$name" "$outbound" "$user" || { rm -f "$metadata_candidate"; return 1; }
+  _rebuild_inbound_template_config config_candidate "$CONFIG_FILE" "$inbound" "$metadata_candidate" "$user" || { rm -f "$metadata_candidate"; return 1; }
+  _commit_template_change "$config_candidate" "$metadata_candidate" "模板 ${name} 已应用到 ${inbound}${user:+ / $user}（出站：${outbound}）。"
 }
 
 add_domain_template_domains() {
@@ -3297,7 +3345,7 @@ add_domain_template_domains() {
   metadata_candidate=$(temp_file)
   _meta_template_domains_add "$META_FILE" "$metadata_candidate" "$name" "$match" "$domains_json" || { rm -f "$metadata_candidate"; return 1; }
   _rebuild_template_bound_inbounds_config config_candidate "$metadata_candidate" "$name" || { rm -f "$metadata_candidate"; return 1; }
-  _commit_template_change "$config_candidate" "$metadata_candidate" "模板 ${name} 已更新，已同步到已应用的入站。"
+  _commit_template_change "$config_candidate" "$metadata_candidate" "模板 ${name} 已更新，已同步到绑定的入站和用户。"
 }
 
 delete_domain_template_domains() {
@@ -3308,27 +3356,29 @@ delete_domain_template_domains() {
   metadata_candidate=$(temp_file)
   _meta_template_domains_delete "$META_FILE" "$metadata_candidate" "$name" "$match" "$domains_json" || { rm -f "$metadata_candidate"; return 1; }
   _rebuild_template_bound_inbounds_config config_candidate "$metadata_candidate" "$name" || { rm -f "$metadata_candidate"; return 1; }
-  _commit_template_change "$config_candidate" "$metadata_candidate" "模板 ${name} 已更新，已同步删除已应用入站中的规则。"
+  _commit_template_change "$config_candidate" "$metadata_candidate" "模板 ${name} 已更新，已同步到绑定的入站和用户。"
 }
 
 remove_domain_template() {
   ensure_dependencies outbound-template-remove; require_supported_core; ensure_config; init_meta
-  local inbound=$1 name=$2 metadata_candidate config_candidate
+  local inbound=$1 name=$2 user=${3-} metadata_candidate config_candidate
+  [[ -z $user ]] || _require_outbound_user "$inbound" "$user" || return 1
   metadata_candidate=$(temp_file)
-  _meta_template_unbind "$META_FILE" "$metadata_candidate" "$inbound" "$name" || { rm -f "$metadata_candidate"; return 1; }
-  _rebuild_inbound_template_config config_candidate "$CONFIG_FILE" "$inbound" "$metadata_candidate" || { rm -f "$metadata_candidate"; return 1; }
-  _commit_template_change "$config_candidate" "$metadata_candidate" "已从入站 ${inbound} 移除模板 ${name}。"
+  _meta_template_unbind "$META_FILE" "$metadata_candidate" "$inbound" "$name" "$user" || { rm -f "$metadata_candidate"; return 1; }
+  _rebuild_inbound_template_config config_candidate "$CONFIG_FILE" "$inbound" "$metadata_candidate" "$user" || { rm -f "$metadata_candidate"; return 1; }
+  _commit_template_change "$config_candidate" "$metadata_candidate" "已从 ${inbound}${user:+ / $user} 移除模板 ${name}。"
 }
 
 update_domain_template_outbound() {
   ensure_dependencies outbound-template-set-outbound; require_supported_core; ensure_config; init_meta
-  local inbound=$1 name=$2 outbound=$3 metadata_candidate config_candidate
+  local inbound=$1 name=$2 outbound=$3 user=${4-} metadata_candidate config_candidate
   inbound_exists "$inbound" || die "找不到入站：$inbound"
+  [[ -z $user ]] || _require_outbound_user "$inbound" "$user" || return 1
   domain_template_exists "$name" || die "找不到模板：$name"
   [[ $outbound == direct ]] || outbound_exists "$outbound" || die "找不到出站：$outbound"
   metadata_candidate=$(temp_file)
-  _meta_template_set_outbound "$META_FILE" "$metadata_candidate" "$inbound" "$name" "$outbound" || { rm -f "$metadata_candidate"; return 1; }
-  _rebuild_inbound_template_config config_candidate "$CONFIG_FILE" "$inbound" "$metadata_candidate" || { rm -f "$metadata_candidate"; return 1; }
+  _meta_template_set_outbound "$META_FILE" "$metadata_candidate" "$inbound" "$name" "$outbound" "$user" || { rm -f "$metadata_candidate"; return 1; }
+  _rebuild_inbound_template_config config_candidate "$CONFIG_FILE" "$inbound" "$metadata_candidate" "$user" || { rm -f "$metadata_candidate"; return 1; }
   _commit_template_change "$config_candidate" "$metadata_candidate" "模板 ${name} 的出站已更新为 ${outbound}（入站：${inbound}）。"
 }
 
@@ -3340,7 +3390,7 @@ list_domain_rules() {
   if [[ $context == --menu ]]; then
     hide_templates=1
     if [[ -e $META_FILE ]]; then
-      owned=$(jq -ce '(.domainTemplates.managed // []) | arrays' "$META_FILE") || return 1
+      owned=$(jq -ce '(.domainTemplates.managed // []) | map(select((.user // "")==""))' "$META_FILE") || return 1
     fi
   fi
   row=$(jq -r --arg inbound "$inbound" --arg hideTemplates "$hide_templates" --argjson owned "$owned" "$(_sbctl_managed_domain_rule_filter)
@@ -3669,18 +3719,10 @@ add_domain_rule() {
   domain_summary=$(jq -r 'join(",")' <<<"$normalized_domains_json")
   tmp=$(temp_file)
   jq --arg inbound "$inbound" --arg match "$match" --arg outbound "$outbound" \
-    --argjson domains "$normalized_domains_json" "$(_sbctl_managed_domain_rule_filter)
-    $(_sbctl_canonical_default_rule_filter)
-    $(_sbctl_domain_rule_insert_filter)
-    def sbctl_insert_domain_rule(\$rules; \$domain):
-      (\$rules | sbctl_domain_insert_index(\$rules; \$inbound; \$match; \$domain)) as \$index |
-      sbctl_insert_rule(\$rules; \$index;
-        ({inbound:[\$inbound]} +
-         (if \$match==\"suffix\" then {domain_suffix:[\$domain]} else {domain:[\$domain]} end) +
-         {action:\"route\",outbound:\$outbound}));
+    --argjson domains "$normalized_domains_json" "$(_sbctl_domain_rule_insert_filter)"'
     .route=(.route // {}) |
-    (.route.rules // []) as \$rules |
-    .route.rules=(reduce \$domains[] as \$domain (\$rules; sbctl_insert_domain_rule(.; \$domain)))" \
+    .route.rules=(reduce $domains[] as $domain ((.route.rules // []);
+      sbctl_insert_domain(.; $inbound; ""; $match; $domain; $outbound)))' \
     "$CONFIG_FILE" >"$tmp"
   if apply_candidate "$tmp"; then
     if ((domain_count == 1)); then
@@ -3699,7 +3741,7 @@ delete_domain_rule() {
   local selected_json='[]' match_label display selected_match selected_domain selected_outbound
   local -a inbound_tags=() inbound_labels=() rule_matches=() rule_domains=() rule_outbounds=() requested=()
   init_meta
-  owned=$(jq -c '.domainTemplates.managed // []' "$META_FILE")
+  owned=$(jq -c '[.domainTemplates.managed[]? | select((.user // "")=="")]' "$META_FILE")
 
   if [[ -n $match || -n $domain ]]; then
     [[ -n $inbound && -n $match && -n $domain ]] || die "用法：sbctl outbound rule delete [入站] [suffix|exact] [域名]"
@@ -3708,7 +3750,7 @@ delete_domain_rule() {
     inbound_exists "$inbound" || die "找不到入站：$inbound"
     selected_inbound=$inbound
     template_owned=$(jq -r --arg inbound "$inbound" --arg match "$match" --arg domain "$domain" '
-      [.domainTemplates.managed[]? | select(.inbound==$inbound and .match==$match and .domain==$domain)] | length' "$META_FILE")
+      [.domainTemplates.managed[]? | select(.inbound==$inbound and (.user // "")=="" and .match==$match and .domain==$domain)] | length' "$META_FILE")
     ((template_owned == 0)) || die "该域名规则由模板管理，请在“管理模板”中调整模板或移除模板。"
     row=$(jq -r --arg inbound "$inbound" --arg match "$match" --arg domain "$domain" "$(_sbctl_managed_domain_rule_filter)
       [.route.rules[]? | select(sbctl_managed_domain_rule and .inbound==[\$inbound]) |
@@ -3812,7 +3854,8 @@ delete_domain_rule() {
 
 delete_outbound() {
   ensure_dependencies outbound-delete; require_supported_core; ensure_config; init_meta
-  local tag=${1-} answer item tmp manual_refs default_refs domain_refs binding_refs metadata_candidate="" owned_records removed_managed
+  local tag=${1-} answer item tmp manual_refs default_refs domain_refs binding_refs user_refs
+  local metadata_candidate scopes rebuilt rc=0
   if [[ -z $tag ]]; then
     local tags=()
     while IFS= read -r item; do [[ -n $item ]] && tags+=("$item"); done < <(jq -r '.outbounds[]?|select(.type=="socks" or .type=="http")|.tag' "$CONFIG_FILE")
@@ -3830,53 +3873,309 @@ delete_outbound() {
     warn "该出站被其他配置引用，请先修改配置。"
     return 1
   fi
-  manual_refs=$(jq -r --arg tag "$tag" "$(_sbctl_managed_domain_rule_filter)
-    $(_sbctl_canonical_default_rule_filter)
-    [.route.rules[]? | select(.outbound==\$tag) |
-      select((sbctl_canonical_default_rule or sbctl_managed_domain_rule) | not)] | length" "$CONFIG_FILE")
+  manual_refs=$(jq -r --arg tag "$tag" "$(_sbctl_scoped_rule_filter)"'
+    [.route.rules[]? | select(.outbound==$tag) |
+      select((sbctl_canonical_default_rule or sbctl_managed_domain_rule or
+        sbctl_user_default_rule or sbctl_user_domain_rule) | not)] | length' "$CONFIG_FILE")
   ((manual_refs == 0)) || { warn "该出站仍被自定义路由规则引用，请先在完整配置中处理。"; return 0; }
   default_refs=$(jq -r --arg tag "$tag" "$(_sbctl_canonical_default_rule_filter)
     [.route.rules[]? | select(sbctl_canonical_default_rule and .outbound==\$tag)] | length" "$CONFIG_FILE")
   domain_refs=$(jq -r --arg tag "$tag" "$(_sbctl_managed_domain_rule_filter)
     [.route.rules[]? | select(sbctl_managed_domain_rule and .outbound==\$tag)] | length" "$CONFIG_FILE")
   binding_refs=$(jq -r --arg tag "$tag" '[.domainTemplates.bindings[]? | select(.outbound==$tag)] | length' "$META_FILE")
-  if ((default_refs > 0 || domain_refs > 0 || binding_refs > 0)); then
+  user_refs=$(jq -r --arg tag "$tag" "$(_sbctl_scoped_rule_filter)"'
+    [.route.rules[]? | select(.outbound==$tag and (sbctl_user_default_rule or sbctl_user_domain_rule))] | length
+  ' "$CONFIG_FILE")
+  if ((default_refs > 0 || domain_refs > 0 || binding_refs > 0 || user_refs > 0)); then
     printf '出站 %s 当前被：\n' "$tag"
     ((default_refs > 0)) && printf '%s 个入站默认出站使用\n' "$default_refs"
     ((domain_refs > 0)) && printf '%s 条域名规则使用\n' "$domain_refs"
     ((binding_refs > 0)) && printf '%s 个模板绑定使用\n' "$binding_refs"
+    ((user_refs > 0)) && printf '%s 条用户路由规则使用\n' "$user_refs"
     printf '删除后：\n'
-    ((default_refs > 0)) && printf '%s 个默认绑定恢复 direct\n' "$default_refs"
+    ((default_refs > 0)) && printf '%s 个入站恢复跟随全局默认出站\n' "$default_refs"
     ((domain_refs > 0)) && printf '%s 条域名规则会一并删除\n' "$domain_refs"
     ((binding_refs > 0)) && printf '%s 个模板绑定会一并移除\n' "$binding_refs"
+    ((user_refs > 0)) && printf '引用此出站的用户规则会移除，保留的模板将重新应用\n'
   fi
   confirm "删除出站 ${tag}？" N || return 0
   tmp=$(temp_file)
   jq --arg tag "$tag" '
     .outbounds |= map(select(.tag!=$tag)) |
-    .route.rules = ((.route.rules // []) | map(select(.outbound!=$tag)))' "$CONFIG_FILE" >"$tmp"
-  if ((binding_refs > 0)); then
+    .route.rules = ((.route.rules // []) | map(select(.outbound!=$tag)))' "$CONFIG_FILE" >"$tmp" || { rm -f "$tmp"; return 1; }
+  if ((binding_refs > 0 || user_refs > 0)); then
     metadata_candidate=$(temp_file)
-    owned_records=$(jq -c '.domainTemplates.managed // []' "$META_FILE")
-    removed_managed=$(jq -c --arg tag "$tag" --argjson owned "$owned_records" '
-      [.route.rules[]? | select(.outbound==$tag) | . as $rule |
-       $owned[] | select(.inbound==$rule.inbound[0] and
-         ((.match=="suffix" and $rule.domain_suffix==[.domain]) or
-          (.match=="exact" and $rule.domain==[.domain])))]' "$CONFIG_FILE")
-    jq --arg tag "$tag" --argjson removed "$removed_managed" '
-      .domainTemplates=(.domainTemplates // {templates:[],bindings:[]}) |
-      .domainTemplates.bindings=[.domainTemplates.bindings[]? | select(.outbound!=$tag)] |
-      .domainTemplates.managed=[.domainTemplates.managed[]? | . as $item |
-        select(any($removed[]; .inbound==$item.inbound and .match==$item.match and .domain==$item.domain) | not)]
-    ' "$META_FILE" >"$metadata_candidate"
-    if apply_candidate_with_meta "$tmp" "$metadata_candidate"; then info "出站 ${tag} 已删除。"; fi
+    scopes=$(jq -c --arg tag "$tag" --slurpfile metadata "$META_FILE" "$(_sbctl_scoped_rule_filter)"'
+      $metadata[0].domainTemplates.bindings as $bindings |
+      [($bindings[]? | select(.outbound==$tag) | {inbound,user}),
+       (.route.rules[]? | select(.outbound==$tag and sbctl_user_domain_rule) |
+        {inbound:.inbound[0],user:.auth_user[0]} as $scope |
+        select(any($bindings[]?; .inbound==$scope.inbound and .user==$scope.user)) | $scope)] | unique[]
+    ' "$CONFIG_FILE") || { rm -f "$tmp" "$metadata_candidate"; return 1; }
+    jq --arg tag "$tag" '.domainTemplates.bindings |= map(select(.outbound!=$tag))' "$META_FILE" >"$metadata_candidate" &&
+      _rebuild_template_scopes_config rebuilt "$tmp" "$metadata_candidate" "$scopes" ||
+      { rm -f "$tmp" "$metadata_candidate"; return 1; }
+    apply_candidate_with_meta "$rebuilt" "$metadata_candidate" || rc=$?
+    rm -f "$rebuilt" "$metadata_candidate"
   else
-    if apply_candidate "$tmp"; then info "出站 ${tag} 已删除。"; fi
+    apply_candidate "$tmp" || rc=$?
   fi
-  rm -f "$tmp" "$metadata_candidate"
+  rm -f "$tmp"
+  ((rc == 0)) || return "$rc"
+  info "出站 ${tag} 已删除。"
 }
 
 # ---- outbound overview display (from layout.sh) ----
+
+# ---- module: user-routing ----
+
+_outbound_user_labels() {
+  jq -j --arg inbound "$1" '
+    .inbounds[]? | select(.tag==$inbound) |
+    (if .type=="anytls" or .type=="hysteria2" then "name"
+     elif .type=="socks" or .type=="http" or .type=="mixed" then "username"
+     else empty end) as $field |
+    [.users[]? | .[$field] | strings | select(length>0)] |
+    group_by(.)[] | select(length==1) | .[0],"\u0000"
+  ' "$CONFIG_FILE"
+}
+
+_require_outbound_user() {
+  local inbound=$1 user=$2 label
+  [[ -n $inbound && -n $user ]] || { warn "请提供入站标签和用户名称。"; return 1; }
+  inbound_exists "$inbound" || { warn "找不到入站：$inbound"; return 1; }
+  while IFS= read -r -d '' label; do
+    [[ $label != "$user" ]] || return 0
+  done < <(_outbound_user_labels "$inbound")
+  warn "入站 ${inbound} 中没有可唯一识别的认证用户：${user}。"
+  return 1
+}
+
+_outbound_user_rules_safe() {
+  local config=$1 inbound=$2 user=$3
+  # Keep terminal custom rules from shadowing user routes or being bypassed.
+  jq -e --arg inbound "$inbound" --arg user "$user" "$(_sbctl_scoped_rule_filter)"'
+    def includes($value):
+      (. == null or . == [] or . == $value) or
+      (type=="array" and index($value)!=null);
+    def managed_public:
+      sbctl_scoped_domain($inbound; "") or (.inbound==[$inbound] and sbctl_canonical_default_rule);
+    def managed_user:
+      .inbound==[$inbound] and (sbctl_user_domain_rule or sbctl_user_default_rule);
+    def protected:
+      .action=="reject" or .action=="hijack-dns";
+    def applicable:
+      .type=="logical" or .invert==true or
+      ((.inbound | includes($inbound)) and (.auth_user | includes($user)));
+    (.route.rules // []) as $rules |
+    ([$rules | to_entries[] |
+      select(.value | managed_public or (managed_user and .auth_user==[$user])) | .key][0] //
+      ($rules | length)) as $boundary |
+    all($rules | to_entries[];
+      .key as $index | .value |
+      managed_public or managed_user or (applicable | not) or
+      .action=="sniff" or .action=="resolve" or .action=="route-options" or
+      (protected and $index < $boundary)) and
+    ([$rules[] | select(managed_public) | sbctl_canonical_default_rule] | . == sort)
+  ' "$config" >/dev/null || {
+    warn "入站 ${inbound} 的自定义路由或公共规则顺序可能影响用户分流，请先检查路由配置。"
+    return 1
+  }
+}
+
+_outbound_user_default_display() {
+  local inbound=$1 user=$2 default
+  default=$(jq -r --arg inbound "$inbound" --arg user "$user" "$(_sbctl_scoped_rule_filter)"'
+    first(.route.rules[]? | select(.inbound==[$inbound] and .auth_user==[$user] and sbctl_user_default_rule) | .outbound) // empty
+  ' "$CONFIG_FILE") || return 1
+  if [[ -n $default ]]; then
+    _outbound_display_name "$default"
+  else
+    default=$(current_outbound_for_inbound "$inbound") || return 1
+    printf '跟随入站（%s）' "$(_outbound_display_name "$default")"
+  fi
+}
+
+outbound_user_list() {
+  local inbound=${1-} label default found=0
+  ensure_dependencies outbound-user-list; ensure_config
+  [[ -n $inbound ]] && inbound_exists "$inbound" || { warn "请提供有效的入站标签。"; return 1; }
+  heading "${inbound} 用户出站"
+  while IFS= read -r -d '' label; do
+    default=$(_outbound_user_default_display "$inbound" "$label") || return 1
+    printf '  %s · 默认出站：%s\n' "$label" "$default"
+    found=1
+  done < <(_outbound_user_labels "$inbound")
+  ((found)) || info "该入站没有可识别的认证用户。"
+}
+
+_outbound_user_apply() {
+  local candidate=$1 message=$2 rc=0
+  if ! jq -e --slurpfile new "$candidate" '. == $new[0]' "$CONFIG_FILE" >/dev/null; then
+    apply_candidate "$candidate" >/dev/null || rc=$?
+  fi
+  rm -f "$candidate"
+  ((rc == 0)) || return "$rc"
+  info "$message"
+}
+
+outbound_user_default() {
+  local inbound=${1-} user=${2-} outbound=${3-} tmp
+  ensure_dependencies outbound-user; require_supported_core; ensure_config
+  _require_outbound_user "$inbound" "$user" || return 1
+  if [[ -n $outbound ]]; then
+    outbound_exists "$outbound" || { warn "找不到出站：$outbound"; return 1; }
+    _outbound_user_rules_safe "$CONFIG_FILE" "$inbound" "$user" || return 1
+  fi
+  tmp=$(temp_file)
+  jq --arg inbound "$inbound" --arg user "$user" --arg outbound "$outbound" "$(_sbctl_domain_rule_insert_filter)"'
+    def user_default:
+      .inbound==[$inbound] and .auth_user==[$user] and sbctl_user_default_rule;
+    (.route.rules // []) as $rules |
+    if any($rules[]; user_default) or $outbound!="" then
+      [$rules[] | select(user_default | not)] as $base |
+      .route.rules=(
+        if $outbound=="" then $base
+        elif ([$rules[] | select(user_default) | .outbound]==[$outbound]) then $rules
+        else
+          ([$base | to_entries[] | select(.value | sbctl_inbound_default_rule($inbound)) |
+            .key][0] // null) as $index |
+          sbctl_insert_rule($base; $index;
+            sbctl_rule_identity($inbound; $user) + {action:"route",outbound:$outbound})
+        end)
+    else . end
+  ' "$CONFIG_FILE" >"$tmp" || { rm -f "$tmp"; return 1; }
+  if [[ -n $outbound ]]; then
+    _outbound_user_apply "$tmp" "${inbound} / ${user} 的默认出站已设置为 ${outbound}。"
+  else
+    _outbound_user_apply "$tmp" "${inbound} / ${user} 的默认出站已恢复跟随入站。"
+  fi
+}
+
+_outbound_user_domain_rows() {
+  local inbound=$1 user=$2 scope=${3-} owned='[]'
+  if [[ -f $META_FILE ]]; then
+    owned=$(jq -c --arg inbound "$inbound" --arg user "$user" "$(_sbctl_scoped_rule_filter)"'
+      [.domainTemplates.managed[]? | select(sbctl_template_scope($inbound; $user)) | .match+":"+.domain]
+    ' "$META_FILE") || return 1
+  fi
+  jq -r --arg inbound "$inbound" --arg user "$user" --arg scope "$scope" --argjson owned "$owned" "$(_sbctl_scoped_rule_filter)"'
+    .route.rules[]? | select(sbctl_scoped_domain($inbound; $user)) |
+    (sbctl_rule_key as $key | ($owned | index($key))!=null) as $from_template |
+    select($scope!="direct" or ($from_template | not)) |
+    (if has("domain_suffix") then ["suffix",.domain_suffix[0]] else ["exact",.domain[0]] end) +
+    [.outbound, (if $from_template then "模板" else "独立规则" end)] | @tsv
+  ' "$CONFIG_FILE"
+}
+
+outbound_user_domain_list() {
+  local inbound=${1-} user=${2-} rows match domain outbound source kind
+  ensure_dependencies outbound-user-rule-list; ensure_config
+  _require_outbound_user "$inbound" "$user" || return 1
+  rows=$(_outbound_user_domain_rows "$inbound" "$user") || return 1
+  [[ -n $rows ]] || { info "该用户暂无专属域名规则。"; return 0; }
+  while IFS=$'\t' read -r match domain outbound source; do
+    if [[ $match == suffix ]]; then kind="域名及子域名"; else kind="精确域名"; fi
+    printf '  %s %s → %s（%s）\n' "$kind" "$domain" "$(_outbound_display_name "$outbound")" "$source"
+  done <<<"$rows"
+}
+
+outbound_user_domain_change() {
+  local operation=$1 inbound=${2-} user=${3-} match=${4-} raw=${5-} outbound=${6-}
+  local normalized domains rows existing_match domain source tmp metadata_candidate rebuilt
+  ensure_dependencies outbound-user-rule; require_supported_core; ensure_config
+  _require_outbound_user "$inbound" "$user" || return 1
+  [[ $match == exact || $match == suffix ]] || { warn "匹配方式只能是 suffix 或 exact。"; return 1; }
+  normalized=$(_normalize_domain_list "$raw") || return 1
+  domains=$(jq -Rsc 'split("\n") | map(select(length>0)) | unique' <<<"$normalized") || return 1
+  if [[ $operation == add ]]; then
+    outbound_exists "$outbound" || { warn "找不到出站：$outbound"; return 1; }
+    _outbound_user_rules_safe "$CONFIG_FILE" "$inbound" "$user" || return 1
+  else
+    rows=$(_outbound_user_domain_rows "$inbound" "$user") || return 1
+    while IFS=$'\t' read -r existing_match domain _ source; do
+      if [[ $existing_match == "$match" && $source == 模板 ]] &&
+        jq -e --arg domain "$domain" 'index($domain)!=null' <<<"$domains" >/dev/null; then
+        warn "域名 ${domain} 由模板管理，请在域名模板库修改，或移除用户模板。"
+        return 1
+      fi
+    done <<<"$rows"
+  fi
+
+  tmp=$(temp_file)
+  jq --arg inbound "$inbound" --arg user "$user" --arg match "$match" --arg outbound "$outbound" \
+    --arg operation "$operation" --argjson domains "$domains" "$(_sbctl_domain_rule_insert_filter)"'
+    def matches_domain($domain):
+      sbctl_scoped_domain($inbound; $user) and sbctl_rule_key==($match+":"+$domain);
+    (.route.rules // []) as $rules |
+    (if $operation=="add" then
+      reduce $domains[] as $domain ($rules;
+        if any(.[]; matches_domain($domain)) then .
+        else sbctl_insert_domain(.; $inbound; $user; $match; $domain; $outbound) end)
+    else
+      [$rules[] | select(. as $rule | any($domains[]; . as $domain |
+        $rule | matches_domain($domain)) | not)]
+    end) as $next |
+    if $next==$rules then . else .route.rules=$next end
+  ' "$CONFIG_FILE" >"$tmp" || { rm -f "$tmp"; return 1; }
+  if [[ $operation == delete && -n $(list_inbound_template_bindings "$inbound" "$user") ]] &&
+    ! jq -e --slurpfile new "$tmp" '. == $new[0]' "$CONFIG_FILE" >/dev/null; then
+    metadata_candidate=$(temp_file)
+    if ! cp "$META_FILE" "$metadata_candidate" ||
+      ! _rebuild_inbound_template_config rebuilt "$tmp" "$inbound" "$metadata_candidate" "$user"; then
+      rm -f "$tmp" "$metadata_candidate"
+      return 1
+    fi
+    rm -f "$tmp"
+    _commit_template_change "$rebuilt" "$metadata_candidate" "${inbound} / ${user} 的域名规则已删除。"
+    return
+  fi
+  _outbound_user_apply "$tmp" "${inbound} / ${user} 的域名规则已处理。"
+}
+
+# Apply the candidate with the same identity change in template metadata.
+_apply_user_template_identity_change() {
+  local config_candidate=$1 inbound=$2 old=$3 new=$4 metadata_candidate rc=0
+  if [[ ! -f $META_FILE ]] || ! jq -e --arg inbound "$inbound" --arg user "$old" "$(_sbctl_scoped_rule_filter)"'
+    any(.domainTemplates.bindings[]?, .domainTemplates.managed[]?; sbctl_template_scope($inbound; $user))
+  ' "$META_FILE" >/dev/null; then
+    apply_candidate "$config_candidate"
+    return
+  fi
+  metadata_candidate=$(temp_file)
+  jq --arg inbound "$inbound" --arg user "$old" --arg new "$new" "$(_sbctl_scoped_rule_filter)"'
+    def change_user:
+      map(if sbctl_template_scope($inbound; $user) then
+        if $new=="" then empty else .user=$new end
+      else . end);
+    .domainTemplates.bindings |= change_user |
+    .domainTemplates.managed |= change_user
+  ' "$META_FILE" >"$metadata_candidate" || { rm -f "$metadata_candidate"; return 1; }
+  apply_candidate_with_meta "$config_candidate" "$metadata_candidate" || rc=$?
+  rm -f "$metadata_candidate"
+  return "$rc"
+}
+
+outbound_user_restore() {
+  local inbound=${1-} user=${2-} assume_yes=${3-} tmp rc=0
+  ensure_dependencies outbound-user-restore; require_supported_core; ensure_config
+  _require_outbound_user "$inbound" "$user" || return 1
+  if [[ $assume_yes != --yes ]]; then
+    [[ -t 0 ]] || { warn "非交互恢复继承需要添加 --yes。"; return 1; }
+    confirm "清除 ${inbound} / ${user} 的独立出站、域名规则和模板，恢复继承？" N || return 0
+  fi
+  tmp=$(temp_file)
+  jq --arg inbound "$inbound" --arg user "$user" "$(_sbctl_scoped_rule_filter)"'
+    if .route.rules then
+      .route.rules |= map(select((.inbound==[$inbound] and .auth_user==[$user] and
+        (sbctl_user_default_rule or sbctl_user_domain_rule)) | not))
+    else . end
+  ' "$CONFIG_FILE" >"$tmp" || { rm -f "$tmp"; return 1; }
+  _apply_user_template_identity_change "$tmp" "$inbound" "$user" "" >/dev/null || rc=$?
+  rm -f "$tmp"
+  ((rc == 0)) || return "$rc"
+  info "${inbound} / ${user} 已恢复继承入站策略。"
+}
 
 # ---- module: share ----
 # Share output aligned with xrayctl's interaction style.
@@ -7635,6 +7934,76 @@ domain_rule_inbound_count() {
     [.route.rules[]? | select(sbctl_managed_domain_rule and .inbound==[\$tag])] | length" "$CONFIG_FILE"
 }
 
+inbound_user_outbound_menu() {
+  local inbound=$1 user answer
+  local -a users=()
+  while IFS= read -r -d '' user; do users+=("$user"); done < <(_outbound_user_labels "$inbound")
+  if ((${#users[@]} == 0)); then
+    info "该入站没有可识别的认证用户。"
+    pause
+    return 0
+  fi
+  answer=1
+  if ((${#users[@]} > 1)); then
+    choose answer "选择用户" "${users[@]}" || return 0
+  fi
+  user_outbound_detail_menu "$inbound" "${users[$((answer-1))]}"
+}
+
+user_outbound_detail_menu() {
+  local inbound=$1 user=$2 choice outbound kind match domains
+  while _require_outbound_user "$inbound" "$user"; do
+    ui_page "用户分流 · ${user}" "主菜单 › 出站管理 › ${inbound}"
+    ui_field "默认出站" "$(_outbound_user_default_display "$inbound" "$user")"
+    ui_section "专属域名规则"
+    outbound_user_domain_list "$inbound" "$user"
+    ui_section "分流操作"
+    ui_option 1 "设置默认出站"
+    ui_option 2 "取消独立默认出站"
+    ui_option 3 "管理模板"
+    ui_option 4 "添加域名规则"
+    ui_option 5 "删除域名规则"
+    ui_option 6 "清除用户分流并恢复继承"
+    ui_footer "返回入站出站管理"
+    read -r -p '  请选择: ' choice || { cancel_input; return 0; }
+    case $choice in
+      1)
+        _outbound_user_rules_safe "$CONFIG_FILE" "$inbound" "$user" || { pause; continue; }
+        select_outbound outbound 1 || continue
+        run_menu_action outbound_user_default "$inbound" "$user" "$outbound"; pause;;
+      2) run_menu_action outbound_user_default "$inbound" "$user"; pause;;
+      3) inbound_template_manage_menu "$inbound" "$user";;
+      4)
+        _outbound_user_rules_safe "$CONFIG_FILE" "$inbound" "$user" || { pause; continue; }
+        choose kind "匹配方式" "域名及所有子域名" "仅精确域名" || continue
+        [[ $kind == 1 ]] && match=suffix || match=exact
+        prompt_value domains "域名（多个用英文逗号分隔）" || continue
+        _normalize_domain_list "$domains" >/dev/null || { pause; continue; }
+        select_outbound outbound 1 || continue
+        run_menu_action outbound_user_domain_change add "$inbound" "$user" "$match" "$domains" "$outbound"; pause;;
+      5) user_domain_delete_menu "$inbound" "$user"; pause;;
+      6) run_menu_action outbound_user_restore "$inbound" "$user"; pause;;
+      0) return 0;; *) warn '无效选项。'; pause;;
+    esac
+  done
+  return 0
+}
+
+user_domain_delete_menu() {
+  local inbound=$1 user=$2 choice match domain outbound
+  local -a labels=() matches=() domains=()
+  while IFS=$'\t' read -r match domain outbound _; do
+    labels+=("${domain} (${match} → ${outbound})")
+    matches+=("$match")
+    domains+=("$domain")
+  done < <(_outbound_user_domain_rows "$inbound" "$user" direct)
+  ((${#labels[@]})) || { info "没有可删除的独立域名规则。"; return 0; }
+  choose choice "选择要删除的规则" "${labels[@]}" || return 0
+  confirm "删除 ${labels[$((choice-1))]}？" N || return 0
+  run_menu_action outbound_user_domain_change delete "$inbound" "$user" \
+    "${matches[$((choice-1))]}" "${domains[$((choice-1))]}"
+}
+
 inbound_outbound_detail_menu() {
   local tag=$1 choice outbound
   while inbound_exists "$tag"; do
@@ -7647,11 +8016,13 @@ inbound_outbound_detail_menu() {
     ui_section "出站策略操作"
     ui_option 1 "设置默认出站"
     ui_option 2 "公共域名分流"
+    ui_option 3 "用户分流"
     ui_footer "返回出站管理"
     read -r -p '  请选择: ' choice || { cancel_input; return 0; }
     case $choice in
       1) run_menu_action assign_outbound "$tag"; pause;;
       2) domain_rule_detail_menu "$tag";;
+      3) inbound_user_outbound_menu "$tag";;
       0) return;;
       *) warn "无效选项。"; pause;;
     esac
@@ -7664,23 +8035,29 @@ inbound_outbound_menu() {
 }
 
 select_inbound_template() {
-  local inbound=$1 __var=$2 answer template_name template_outbound
+  local inbound=$1 __var=$2 user=${3-} answer template_name template_outbound
   local -a names=()
   while IFS=$'\t' read -r template_name template_outbound; do
     [[ -n $template_name ]] && names+=("$template_name")
-  done < <(list_inbound_template_bindings "$inbound")
-  ((${#names[@]})) || { warn "当前入站还没有应用模板。"; return 1; }
+  done < <(list_inbound_template_bindings "$inbound" "$user")
+  ((${#names[@]})) || { warn "还没有应用模板。"; return 1; }
   choose answer "选择模板" "${names[@]}" || return 1
   printf -v "$__var" '%s' "${names[$((answer-1))]}"
 }
 
 inbound_template_manage_menu() {
-  local inbound=$1 choice name outbound
+  local inbound=$1 user=${2-} choice name outbound scope bindings label="入站"
+  scope=$inbound
+  if [[ -n $user ]]; then scope+=" / $user"; label="用户"; fi
   while inbound_exists "$inbound"; do
-    ui_page "入站模板 · ${inbound}" "主菜单 › 出站管理 › ${inbound} › 公共域名分流"
+    ui_page "${label}模板 · ${scope}" "主菜单 › 出站管理 › ${inbound}"
     ui_section "已应用模板"
-    while IFS=$'\t' read -r name outbound; do [[ -n $name ]] && printf '  %s → %s\n' "$name" "$outbound"; done \
-      < <(list_inbound_template_bindings "$inbound")
+    bindings=$(list_inbound_template_bindings "$inbound" "$user") || return 1
+    if [[ -n $bindings ]]; then
+      while IFS=$'\t' read -r name outbound; do printf '  %s → %s\n' "$name" "$outbound"; done <<<"$bindings"
+    else
+      printf '  无\n'
+    fi
     ui_section "模板操作"
     ui_option 1 "添加模板"
     ui_option 2 "移除模板"
@@ -7688,14 +8065,14 @@ inbound_template_manage_menu() {
     ui_footer "返回域名分流"
     read -r -p '  请选择: ' choice || { cancel_input; return 0; }
     case $choice in
-      1) run_menu_action apply_domain_template_menu "$inbound"; pause;;
+      1) run_menu_action apply_domain_template_menu "$inbound" "$user"; pause;;
       2)
-        select_inbound_template "$inbound" name || { pause; continue; }
-        confirm "从入站 ${inbound} 移除模板 ${name}？" N || continue
-        run_menu_action remove_domain_template "$inbound" "$name"; pause;;
+        select_inbound_template "$inbound" name "$user" || { pause; continue; }
+        confirm "从 ${scope} 移除模板 ${name}？" N || continue
+        run_menu_action remove_domain_template "$inbound" "$name" "$user"; pause;;
       3)
-        select_inbound_template "$inbound" name || { pause; continue; }
-        run_menu_action change_inbound_template_outbound "$inbound" "$name"; pause;;
+        select_inbound_template "$inbound" name "$user" || { pause; continue; }
+        run_menu_action change_inbound_template_outbound "$inbound" "$name" "$user"; pause;;
       0) return;; *) warn '无效选项。'; pause;;
     esac
   done
@@ -7800,16 +8177,17 @@ template_library_menu() {
 }
 
 apply_domain_template_menu() {
-  local inbound=$1 name outbound
+  local inbound=$1 user=${2-} name outbound
   select_domain_template name || return 1
+  [[ -z $user ]] || _outbound_user_rules_safe "$CONFIG_FILE" "$inbound" "$user" || return 1
   select_outbound outbound 1 || return 1
-  apply_domain_template "$inbound" "$name" "$outbound"
+  apply_domain_template "$inbound" "$name" "$outbound" "$user"
 }
 
 change_inbound_template_outbound() {
-  local inbound=$1 name=$2 outbound
+  local inbound=$1 name=$2 user=${3-} outbound
   select_outbound outbound 1 || return 1
-  update_domain_template_outbound "$inbound" "$name" "$outbound"
+  update_domain_template_outbound "$inbound" "$name" "$outbound" "$user"
 }
 
 outbound_menu() {
@@ -8050,6 +8428,13 @@ sbctl - sing-box Linux 管理器
   sbctl outbound rule list [入站]
   sbctl outbound rule add <入站> <suffix|exact> <域名[,域名...]> <出站>
   sbctl outbound rule delete [入站] [suffix|exact] [域名]
+  sbctl outbound user list <入站>
+  sbctl outbound user set <入站> <用户> <出站>
+  sbctl outbound user unset <入站> <用户>
+  sbctl outbound user rule list <入站> <用户>
+  sbctl outbound user rule add <入站> <用户> <suffix|exact> <域名[,域名...]> <出站>
+  sbctl outbound user rule delete <入站> <用户> <suffix|exact> <域名[,域名...]>
+  sbctl outbound user restore <入站> <用户> [--yes]
 
   sbctl client list [标签]
   sbctl client add [标签]
@@ -8150,6 +8535,23 @@ dispatch() {
             add) add_domain_rule "${3-}" "${4-}" "${5-}" "${6-}";;
             delete|remove) delete_domain_rule "${3-}" "${4-}" "${5-}";;
             *) die "未知 outbound rule 子命令：${2}";;
+          esac
+          ;;
+        user)
+          case ${2:-list} in
+            list) outbound_user_list "${3-}";;
+            set) outbound_user_default "${3-}" "${4-}" "${5:?请提供出站标签}";;
+            unset) outbound_user_default "${3-}" "${4-}";;
+            rule)
+              case ${3:-list} in
+                list) outbound_user_domain_list "${4-}" "${5-}";;
+                add) outbound_user_domain_change add "${4-}" "${5-}" "${6-}" "${7-}" "${8-}";;
+                delete|remove) outbound_user_domain_change delete "${4-}" "${5-}" "${6-}" "${7-}";;
+                *) die "未知 outbound user rule 子命令：${3}";;
+              esac
+              ;;
+            restore) outbound_user_restore "${3-}" "${4-}" "${5-}";;
+            *) die "未知 outbound user 子命令：${2}";;
           esac
           ;;
         *) die "未知 outbound 子命令：${1}";;
