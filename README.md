@@ -41,11 +41,9 @@ BBR 是主机全局开关，sbctl 与 xrayctl 都读取内核当前状态，也�
 
 绑定不同 IP 的入站可以共用监听端口。启用端口跳跃的 Hysteria2 入站也可以在不同 IP 上使用同一段 UDP 端口，各自转发到对应的监听端口。流量和额度按入站标签独立计算。旧的通配监听仍可使用，并会与覆盖范围重叠的端口设置冲突。
 
-### 本机 IPv6 出站回退边界
+### 本机 IP 出站
 
-本机 IPv6 出站可以选择一个本机 IPv4 作为 fallback。该机制面向“域名 + TCP”的 Happy Eyeballs：域名同时解析出 AAAA 与 A 时优先启动 IPv6，IPv6 仍未建立连接则约 300ms 后并发启动 IPv4，先成功的连接胜出。纯 IP 目标不会触发域名地址族竞速；UDP 也不保证在 IPv6 黑洞场景下自动切换到 IPv4。
-
-CI 使用真实 sing-box `1.13.18` 校验 fallback 配置并执行 TCP 黑洞回退测试。测试中的 `1.14` mock 只保护 JSON 生成分支，不能作为兼容性依据；未来声明支持 sing-box `1.14` 前，必须增加真实 `1.14.x` binary 的 CI 检查与集成测试。
+选择本机 IPv4 或 IPv6 后，脚本直接绑定所选地址，域名仅解析对应地址族。选择 IPv6 时不再询问 IPv4 回退地址。以前创建的双栈出站和现有路由保持原样。要改用单个地址，请在对应分流菜单重新选择本机 IP。
 
 ## 安装
 
@@ -330,7 +328,7 @@ GitHub Actions 会：
 - 对主脚本、模块和测试执行 Bash/POSIX shell 语法检查；
 - 运行 ShellCheck 和 `git diff --check`；
 - 安装当前稳定 sing-box，以真实 `sing-box check` 执行协议回归；
-- 固定下载并校验 sing-box `1.13.18`，对本机 IPv6 fallback 执行真实配置检查和 TCP Happy Eyeballs 黑洞回退测试；
+- 固定下载并校验 sing-box `1.13.18`，校验单地址出站配置，并测试旧版双栈配置的 TCP 回退兼容性；
 - 测试证书、Cloudflare、备份/恢复、路由、事务回滚、Certbot 多账户、卸载和 BBR 安全边界；
 - 在 Alpine 容器再次运行生命周期/Cloudflare/成熟度测试，覆盖 musl/OpenRC 兼容面。
 

@@ -279,18 +279,15 @@ add_domain_rule in-test suffix OPENAI.COM socks-A
   [[ $(_ensure_local_outbound 2001:db8::1234) == "$local_tag" ]]
   jq -e --arg tag "$local_tag" '.outbounds | any(.[]; .tag==$tag and .domain_resolver=={"server":"sbctl-local-dns","strategy":"ipv6_only"})' "$CONFIG_FILE" >/dev/null
 
-  # IPv6 selection alone remains a pure IPv6 outbound; only an explicit
-  # fallback choice creates a dual-stack outbound.
+  # IPv6 selection must require just one prompt even on dual-stack hosts.
   detect_local_ips() {
     printf '%s\t%s\t%s\n' '192.0.2.123 (IPv4)' 192.0.2.123 eth0
     printf '%s\t%s\t%s\n' '198.51.100.9 (IPv4)' 198.51.100.9 eth1
     printf '%s\t%s\t%s\n' '2001:db8::1234 (IPv6)' 2001:db8::1234 eth0
   }
   original_choose=$(declare -f choose)
-  original_sing_box_version=$(declare -f sing_box_version)
   choose_prompts=()
   desired_top=''
-  desired_fallback=1
   choose() {
     local __var=$1 prompt=$2; shift 2
     local -a options=("$@")
@@ -303,10 +300,6 @@ add_domain_rule in-test suffix OPENAI.COM socks-A
         return 0
       done
       return 1
-    fi
-    if [[ $prompt == 'IPv4 回退' ]]; then
-      printf -v "$__var" '%s' "$desired_fallback"
-      return 0
     fi
     return 1
   }
@@ -337,29 +330,30 @@ add_domain_rule in-test suffix OPENAI.COM socks-A
   ! printf '%s\n' "${choose_prompts[@]}" | grep -Fxq 'IPv4 回退'
 
   desired_top='2001:db8::1234'
-  desired_fallback=1
   choose_prompts=()
   select_outbound choice_outbound 1
   [[ $choice_outbound == local-2001-db8--1234 ]]
-  grep -Fxq 'IPv4 回退' <<<"${choose_prompts[*]}"
-  jq -e --arg tag "$choice_outbound" '.outbounds | any(.[]; .tag==$tag and has("inet6_bind_address") and (.inet4_bind_address|not) and (.domain_strategy|not) and (.fallback_delay|not))' "$CONFIG_FILE" >/dev/null
+  [[ ${#choose_prompts[@]} == 1 && ${choose_prompts[0]} == 选择出站 ]]
+  ipv6_tag=$choice_outbound
+  jq -e --arg tag "$ipv6_tag" '
+    any(.outbounds[]; .tag==$tag and .inet6_bind_address=="2001:db8::1234" and
+      .domain_resolver.strategy=="ipv6_only" and (has("inet4_bind_address")|not) and
+      (has("fallback_delay")|not)) and
+    all(.outbounds[]; (.tag|startswith("local-prefer6-")|not))' "$CONFIG_FILE" >/dev/null
 
-  desired_fallback=2
-  choose_prompts=()
-  select_outbound choice_outbound 1
-  dual_tag=$choice_outbound
-  [[ $dual_tag == local-prefer6-* ]]
-  jq -e --arg tag "$dual_tag" '.outbounds | any(.[]; .tag==$tag and .type=="direct" and .inet6_bind_address=="2001:db8::1234" and .inet4_bind_address=="192.0.2.123" and .domain_resolver=={"server":"sbctl-local-dns","strategy":"prefer_ipv6"} and .fallback_delay=="300ms" and (.domain_strategy|not))' "$CONFIG_FILE" >/dev/null
+  # Older configurations may still reference dual-stack outbounds.
+  dual_tag=local-prefer6-legacy-a
+  pair_b_tag=local-prefer6-legacy-b
+  tmp=$(temp_file)
+  jq --arg a "$dual_tag" --arg b "$pair_b_tag" '
+    .outbounds += ([[$a,"192.0.2.123"],[$b,"198.51.100.9"]] | map({
+      type:"direct",tag:.[0],inet6_bind_address:"2001:db8::1234",inet4_bind_address:.[1],
+      domain_resolver:{server:"sbctl-local-dns",strategy:"prefer_ipv6"},fallback_delay:"300ms"
+    }))' "$CONFIG_FILE" >"$tmp"
+  mv "$tmp" "$CONFIG_FILE"
   [[ $(_outbound_display_name "$dual_tag") == '2001:...:1234 → 192.0.2.123' ]]
   [[ $(_outbound_endpoint_display 2001:db8:1700::1234 5000) == '[2001:...:1234]:5000' ]]
   [[ $(_outbound_endpoint_display 192.0.2.123 5000) == '192.0.2.123:5000' ]]
-  [[ $(_ensure_prefer_ipv6_outbound 2001:db8::1234 192.0.2.123) == "$dual_tag" ]]
-  [[ $(jq '[.outbounds[] | select(.tag|startswith("local-prefer6-"))] | length' "$CONFIG_FILE") == 1 ]]
-
-  pair_b_tag=$(_ensure_prefer_ipv6_outbound 2001:db8::1234 198.51.100.9)
-  [[ $pair_b_tag != "$dual_tag" ]]
-  [[ $(_ensure_prefer_ipv6_outbound 2001:db8::1234 198.51.100.9) == "$pair_b_tag" ]]
-  [[ $(jq '[.outbounds[] | select(.tag|startswith("local-prefer6-"))] | length' "$CONFIG_FILE") == 2 ]]
 
   add_domain_rule dual-test exact fallback.example.com "$dual_tag"
   add_domain_rule dual-test-2 exact fallback.example.com "$pair_b_tag"
@@ -390,12 +384,10 @@ add_domain_rule in-test suffix OPENAI.COM socks-A
       else empty
       end]' "$CONFIG_FILE")" ]]
 
-  # Schema-generation guard only: a mocked version string is not evidence of
-  # sing-box 1.14 compatibility. A real 1.14 binary must be added to CI before
-  # support is claimed.
-  sing_box_version() { printf '1.14.0'; }
-  modern_tag=$(_ensure_prefer_ipv6_outbound 2001:db8::5678 192.0.2.123)
-  jq -e --arg tag "$modern_tag" '.outbounds | any(.[]; .tag==$tag and .domain_resolver=={"server":"sbctl-local-dns","strategy":"prefer_ipv6"} and .fallback_delay=="300ms" and (.domain_strategy|not))' "$CONFIG_FILE" >/dev/null
+  cp "$CONFIG_FILE" "$CASE/before-reselect.json"
+  select_outbound choice_outbound 1
+  [[ $choice_outbound == "$ipv6_tag" ]]
+  cmp "$CONFIG_FILE" "$CASE/before-reselect.json"
 
   detect_local_ips() {
     printf '%s\t%s\t%s\n' '2001:db8::1234 (IPv6)' 2001:db8::1234 eth0
@@ -406,7 +398,6 @@ add_domain_rule in-test suffix OPENAI.COM socks-A
   [[ $choice_outbound == local-2001-db8--1234 ]]
   ! printf '%s\n' "${choose_prompts[@]}" | grep -Fxq 'IPv4 回退'
 
-  eval "$original_sing_box_version"
   eval "$original_choose"
 
   add_domain_rule in-test suffix managed-delete.test socks-A
@@ -448,8 +439,8 @@ if [[ -n ${SBCTL_REAL_SING_BOX_BIN:-} ]]; then
     printf 'expected real sing-box %s.x, got %s\n' "$expected_series" "${real_version:-unknown}" >&2
     exit 1
   }
-  real_config="$MOCK/real-fallback-check.json"
-  jq -n --argjson outbound "$(jq -c --arg tag "$dual_tag" '.outbounds[] | select(.tag==$tag)' "$CONFIG_FILE")" '
+  real_config="$MOCK/real-ipv6-check.json"
+  jq -n --argjson outbound "$(jq -c --arg tag "$ipv6_tag" '.outbounds[] | select(.tag==$tag)' "$CONFIG_FILE")" '
     {
       log:{level:"warn"},
       dns:{servers:[{type:"local",tag:"sbctl-local-dns"}]},
@@ -459,6 +450,6 @@ if [[ -n ${SBCTL_REAL_SING_BOX_BIN:-} ]]; then
     }
   ' >"$real_config"
   "$SBCTL_REAL_SING_BOX_BIN" check -c "$real_config"
-  printf 'real sing-box %s fallback config check passed.\n' "$real_version"
+  printf 'real sing-box %s IPv6 config check passed.\n' "$real_version"
 fi
 printf 'sbctl outbound domain tests passed.\n'
