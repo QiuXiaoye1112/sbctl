@@ -50,7 +50,7 @@ trap - ERR
   }' >"$CONFIG_FILE"
   output=$(domain_rule_detail_menu imported <<<0 2>&1)
   grep -Fq 'test.example' <<<"$output"
-  grep -Fq '0) 返回入站出站管理' <<<"$output"
+  grep -Fq '0) 返回' <<<"$output"
   [[ ! -e $META_FILE && $output != *'无法显示当前域名规则'* ]]
 )
 

@@ -675,6 +675,25 @@ create_domain_template() {
   info "模板 ${name} 已创建。"
 }
 
+delete_domain_template() {
+  ensure_dependencies outbound-template-remove; require_supported_core; ensure_config
+  local name=$1 metadata_candidate config_candidate scopes
+  domain_template_exists "$name" || { warn "找不到模板：$name"; return 1; }
+  confirm "删除模板 ${name}？其入站和用户绑定及对应规则也会移除。" N || return 0
+  # Capture affected scopes before removing their bindings.
+  scopes=$(jq -c --arg name "$name" '
+    [.domainTemplates.bindings[]? | select(.template==$name) | {inbound,user}] | unique[]
+  ' "$META_FILE") || return 1
+  metadata_candidate=$(temp_file)
+  jq --arg name "$name" '
+    .domainTemplates.templates |= map(select(.name!=$name)) |
+    .domainTemplates.bindings = [.domainTemplates.bindings[]? | select(.template!=$name)]
+  ' "$META_FILE" >"$metadata_candidate" || { rm -f "$metadata_candidate"; return 1; }
+  _rebuild_template_scopes_config config_candidate "$CONFIG_FILE" "$metadata_candidate" "$scopes" ||
+    { rm -f "$metadata_candidate"; return 1; }
+  _commit_template_change "$config_candidate" "$metadata_candidate" "模板 ${name} 已删除。"
+}
+
 apply_domain_template() {
   ensure_dependencies outbound-template-apply; require_supported_core; ensure_config; init_meta
   local inbound=$1 name=$2 outbound=$3 user=${4-} metadata_candidate config_candidate
@@ -736,15 +755,15 @@ update_domain_template_outbound() {
 # Pure display — only sbctl's strict canonical domain rules are shown.
 list_domain_rules() {
   ensure_dependencies outbound-rule-list; ensure_config
-  local inbound=${1-} context=${2-} row group_inbound="" number=0 match domain outbound group_start display match_label hide_templates=0 owned='[]'
+  local inbound=${1-} context=${2-} user=${3-} row group_inbound="" number=0 match domain outbound group_start display match_label hide_templates=0 owned='[]'
   [[ -z $inbound ]] || inbound_exists "$inbound" || die "找不到入站：$inbound"
   if [[ $context == --menu ]]; then
     hide_templates=1
     if [[ -e $META_FILE ]]; then
-      owned=$(jq -ce '(.domainTemplates.managed // []) | map(select((.user // "")==""))' "$META_FILE") || return 1
+      owned=$(jq -ce --arg user "$user" '(.domainTemplates.managed // []) | map(select((.user // "")==$user))' "$META_FILE") || return 1
     fi
   fi
-  row=$(jq -r --arg inbound "$inbound" --arg hideTemplates "$hide_templates" --argjson owned "$owned" "$(_sbctl_managed_domain_rule_filter)
+  row=$(jq -r --arg inbound "$inbound" --arg user "$user" --arg hideTemplates "$hide_templates" --argjson owned "$owned" "$(_sbctl_scoped_rule_filter)
     $SBCTL_DISPLAY_JQ
     def template_owned:
       (. as \$rule | any(\$owned[];
@@ -753,7 +772,7 @@ list_domain_rules() {
          (.match==\"exact\" and \$rule.domain==[.domain]))));
     display_index as \$names |
     ([.route.rules[]? |
-      select(sbctl_managed_domain_rule and (\$hideTemplates!=\"1\" or (template_owned|not))) |
+      select((if \$user==\"\" then sbctl_managed_domain_rule else sbctl_scoped_domain(\$inbound; \$user) end) and (\$hideTemplates!=\"1\" or (template_owned|not))) |
       .inbound[0] as \$rule_inbound |
       (if has(\"domain_suffix\") then \"suffix\" else \"exact\" end) as \$match |
       (if \$match==\"suffix\" then .domain_suffix[0] else .domain[0] end) as \$domain |
@@ -798,7 +817,7 @@ list_outbound_overview() {
   local context=${1-} inbound outbound type server port user display endpoint number=0 columns=72
   if [[ $context == --menu ]]; then
     columns=$(ui_width)
-    ui_section "入站默认出站"
+    ui_section "入站与出站规则"
   else
     heading "入站与出站规则"
   fi
@@ -806,13 +825,15 @@ list_outbound_overview() {
     info "还没有入站。"
   else
     if [[ $context == --menu ]]; then
-      printf '  %s入站 → 出站%s\n' "$C_DIM" "$C_RESET"
+      printf '  %s' "$C_DIM"
+      print_table_cell "入站" 22; printf '  默认出站%s\n' "$C_RESET"
     else
       print_table_cell_clipped "入站" 26; printf '| 出站\n'
     fi
     while IFS= read -r -d '' inbound && IFS= read -r -d '' display; do
       if [[ $context == --menu ]]; then
-        printf '  %s → %s\n' "$inbound" "$display"
+        printf '  '
+        print_table_cell_clipped "$inbound" 22; printf '  %s\n' "$display"
       else
         print_table_cell_clipped "$inbound" 26; printf '| %s\n' "$display"
       fi
@@ -823,7 +844,7 @@ list_outbound_overview() {
     ' "$CONFIG_FILE")
   fi
 
-  if [[ $context == --menu ]]; then ui_section "SOCKS5 / HTTP 出站"; else heading "SOCKS5 / HTTP 出站"; fi
+  if [[ $context == --menu ]]; then ui_section "代理出站"; else heading "SOCKS5 / HTTP 出站"; fi
   if ! jq -e '.outbounds[]?|select(.type=="socks" or .type=="http")' "$CONFIG_FILE" >/dev/null; then
     info "还没有代理出站。"
     return 0
@@ -832,9 +853,8 @@ list_outbound_overview() {
     if ((columns >= 64)); then
       printf '  %s' "$C_DIM"
       print_table_cell "标签" 18
-      print_table_cell "协议" 9
-      print_table_cell "地址" 24
-      printf '用户%s\n' "$C_RESET"
+      print_table_cell "协议" 8
+      printf '地址%s\n' "$C_RESET"
     fi
   else
     print_table_cell "序号" 4; printf '| '
@@ -850,11 +870,9 @@ list_outbound_overview() {
       if ((columns >= 64)); then
         printf '  '
         print_table_cell_clipped "$outbound" 16; printf '  '
-        print_table_cell "$type" 7; printf '  '
-        print_table_cell_clipped "$endpoint" 22; printf '  '
-        print_table_cell_clipped "${user:-无}" "$((columns - 53))"; printf '\n'
+        print_table_cell "$type" 6; printf '  %s\n' "$endpoint"
       else
-        printf '  %s · %s\n    %s\n    用户 %s\n' "$outbound" "$type" "$endpoint" "${user:-无}"
+        printf '  %s · %s\n    %s\n' "$outbound" "$type" "$endpoint"
       fi
     else
       print_table_cell "$number" 4; printf '| '
@@ -932,7 +950,7 @@ add_outbound() {
 }
 
 select_outbound() {
-  local __var=$1 include_direct=${2:-1} item answer selected
+  local __var=$1 include_direct=${2:-1} item answer selected inherit_inbound=${3-} inherit_user=${4-} inherited
   local tags=() local_ips=() local_ip_tags=() local_raw_ips=()
   ((include_direct == 0)) || tags+=(direct)
   while IFS= read -r item; do [[ -n $item ]] && tags+=("$item"); done < <(
@@ -964,8 +982,17 @@ select_outbound() {
       display_labels+=("$t")
     fi
   done
+  if [[ -n $inherit_inbound ]]; then
+    inherited=$(current_outbound_for_inbound "$inherit_inbound") || return 1
+    display_labels=("跟随入站（$(_outbound_display_name "$inherited")）" "${display_labels[@]}")
+    tags=("" "${tags[@]}")
+  fi
   choose answer "选择出站" "${display_labels[@]}" || return 1
   selected=${tags[$((answer-1))]}
+  if [[ -n $inherit_inbound && -n $selected ]]; then
+    # Validate before a local-IP selection can create an outbound.
+    _outbound_user_rules_safe "$CONFIG_FILE" "$inherit_inbound" "$inherit_user" || { pause; return 1; }
+  fi
   if [[ $selected =~ ^local- ]]; then
     local ip=""
     ip=$(jq -r --arg tag "$selected" '.outbounds[]?|select(.tag==$tag)|(.inet4_bind_address // .inet6_bind_address // empty)' "$CONFIG_FILE" 2>/dev/null || true)

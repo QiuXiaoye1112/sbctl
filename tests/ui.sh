@@ -110,7 +110,7 @@ INPUT
 )
 [[ $out == *'出站管理 · edge-quic'*'域名分流 · edge-quic'*'入站模板 · edge-quic'* ]]
 [[ $out == *'入站模板 · edge-quic'*'域名分流 · edge-quic'*'出站管理 · edge-quic'*'assigned outbound for edge-quic'* ]]
-[[ $out == *'域名模板库'*'1) 新建模板'*'2) 管理模板'*'模板 · templateA'*'0) 返回域名模板库'*'1) 新建模板'* ]]
+[[ $out == *'域名模板库'*'1) 新建模板'*'2) 管理模板'*'3) 删除模板'*'模板 · templateA'*'0) 返回'*'1) 新建模板'* ]]
 
 clear_screen() { printf '[clear]\n'; }
 add_inbound() { printf 'inbound wizard\n'; }

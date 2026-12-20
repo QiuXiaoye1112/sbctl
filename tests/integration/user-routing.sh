@@ -60,6 +60,8 @@ JSON
         (range($n)|{action:"route",inbound:["x"],auth_user:["u0"],domain:["d\(.).example"],outbound:"ip"})
       ]}}' >"$CONFIG_FILE"
     : >"$WORK/queries"
+    overview=$(_inbound_routing_overview x)
+    [[ $overview == *'默认出站：192.0.2.3'*"分流规则：$n 条"*'跟随入站（direct）'* && $overview != *dup* ]]
     listing=$(outbound_user_list x)
     [[ $listing == *'u0 · 默认出站：192.0.2.3'* && $listing == *'u1 · 默认出站：跟随入站（direct）'* && $listing != *dup* ]]
     domains=$(outbound_user_domain_list x u0)
@@ -83,7 +85,21 @@ users=$(dispatch outbound user list a)
 rules=$(dispatch outbound user rule list a alice)
 [[ $rules == *private.example.com*one* && $rules == *extra.example.com* ]]
 menu=$(inbound_outbound_detail_menu a <<< $'3\n1\n0\n0')
-[[ $menu == *'用户分流 · alice'*'设置默认出站'*'管理模板'* ]]
+[[ $menu == *'入站公共策略'*'分流规则：1 条'*'用户：'*alice*'分流规则：3 条'*bob*'3) 用户出站管理'* ]]
+[[ $menu == *'用户出站管理 · alice'*'精确 → one'*'子域名 → two'*'1) 设置默认出站'*'2) 管理模板'*'3) 添加规则'*'4) 删除规则'* ]]
+[[ $menu != *secret* && $menu != *'清除用户分流'* ]]
+(
+  detect_local_ips() { :; }
+  pause() { :; }
+  confirm() { return 1; }
+  before=$(cat "$CONFIG_FILE")
+  deletion=$(user_domain_delete_menu a alice <<<1)
+  [[ $deletion == *'选择要删除的域名规则'*'（精确 → one）'*'将要删除：'* && $deletion != *'exact'* ]]
+  [[ $(cat "$CONFIG_FILE") == "$before" ]]
+  run_menu_action() { printf '<%s>' "$@"; }
+  selection=$(user_outbound_detail_menu a alice <<< $'1\n1\n0')
+  [[ $selection == *'1) 跟随入站（direct）'*'2) direct'*'<outbound_user_default><a><alice><>'* ]]
+)
 if dispatch outbound user set anonymous alice one >/dev/null 2>&1; then exit 1; fi
 
 # Model sing-box's first-match order, including the existing reject rule.
@@ -111,6 +127,10 @@ jq -e '
   any(.route.rules[]; .inbound==["a"] and .auth_user==null and .domain_suffix==["template.example.net"] and .outbound=="one") and
   any(.route.rules[]; .inbound==["b"] and .auth_user==["alice"] and .domain_suffix==["template.example.net"] and .outbound=="one")
 ' "$CONFIG_FILE" >/dev/null
+overview=$(_inbound_routing_overview a)
+[[ $overview == *'shared → one'*'用户：'*'shared → two'* ]]
+detail=$(user_outbound_detail_menu a alice <<< $'2\n0\n0')
+[[ $detail == *'shared → two'*'用户模板 · alice'*'1) 应用模板'*'2) 移除模板'* && $detail != *template.example.net* ]]
 if dispatch outbound user rule delete a alice suffix template.example.net >/dev/null 2>&1; then exit 1; fi
 dispatch outbound user rule delete a alice exact private.example.com,extra.example.com >/dev/null
 jq -e 'any(.route.rules[]; .inbound==["a"] and .auth_user==["alice"] and
@@ -131,6 +151,9 @@ cp "$META_FILE" "$WORK/before-meta"
 service_is_active() { return 0; }
 restart_service_checked() { return 1; }
 service_restart() { :; }
+if delete_domain_template shared >/dev/null 2>&1; then exit 1; fi
+cmp "$CONFIG_FILE" "$WORK/before-config"
+cmp "$META_FILE" "$WORK/before-meta"
 if update_domain_template_outbound renamed-in shared one renamed >/dev/null 2>&1; then exit 1; fi
 cmp "$CONFIG_FILE" "$WORK/before-config"
 cmp "$META_FILE" "$WORK/before-meta"
@@ -140,6 +163,21 @@ commit_metadata_mutation _meta_template_add backup
 add_domain_template_domains backup suffix template.example.net >/dev/null
 apply_domain_template renamed-in backup one renamed >/dev/null
 apply_domain_template renamed-in shared two renamed >/dev/null
+(
+  CONFIG_FILE="$WORK/delete-config.json"
+  META_FILE="$WORK/delete-meta.json"
+  cp "$SBCTL_CONFIG_FILE" "$CONFIG_FILE"
+  cp "$SBCTL_META_FILE" "$META_FILE"
+  ( confirm() { return 1; }; delete_domain_template shared )
+  cmp "$CONFIG_FILE" "$SBCTL_CONFIG_FILE"
+  cmp "$META_FILE" "$SBCTL_META_FILE"
+  delete_domain_template shared >/dev/null
+  jq -e 'all(.domainTemplates.templates[]; .name!="shared") and
+    all(.domainTemplates.bindings[]; .template!="shared")' "$META_FILE" >/dev/null
+  jq -e 'any(.route.rules[]; .auth_user==["renamed"] and .domain_suffix==["template.example.net"] and .outbound=="one") and
+    any(.route.rules[]; .auth_user==["renamed"] and .domain_suffix==["private.example.com"]) and
+    all(.route.rules[]; .auth_user==["renamed"] or .domain_suffix!=["template.example.net"])' "$CONFIG_FILE" >/dev/null
+)
 delete_outbound two >/dev/null
 jq -e 'all(.route.rules[]; .outbound!="two") and any(.route.rules[]; .auth_user==["renamed"] and
   .domain_suffix==["template.example.net"] and .outbound=="one")' "$CONFIG_FILE" >/dev/null

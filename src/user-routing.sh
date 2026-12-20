@@ -7,8 +7,9 @@ readonly SBCTL_USER_LABELS_JQ='
     (if .type=="anytls" or .type=="hysteria2" then "name"
      elif .type=="socks" or .type=="http" or .type=="mixed" then "username"
      else empty end) as $field |
-    [.users[]? | .[$field] | strings | select(length>0)] |
-    group_by(.)[] | select(length==1) | .[0];
+    [.users[]? | .[$field] | strings | select(length>0)] as $users |
+    (reduce $users[] as $u ({}; .[$u]+=1)) as $counts |
+    $users[] | select($counts[.]==1);
 '
 
 _outbound_user_labels() {
@@ -69,6 +70,33 @@ _outbound_user_default_display() {
     default=$(current_outbound_for_inbound "$inbound") || return 1
     printf '跟随入站（%s）' "$(_outbound_display_name "$default")"
   fi
+}
+
+# Render all users in one pass without creating metadata for imported configs.
+_inbound_routing_overview() {
+  local meta=/dev/null
+  [[ ! -f $META_FILE ]] || meta=$META_FILE
+  jq -r --arg inbound "$1" --slurpfile meta "$meta" "$(_sbctl_scoped_rule_filter)$SBCTL_DISPLAY_JQ$SBCTL_USER_LABELS_JQ"'
+    display_index as $names |
+    def display: $names[.] // .;
+    ((inbound_defaults[$inbound] | select(.!="")) // fallback | display) as $base |
+    (reduce ($meta[0].domainTemplates.bindings[]? | select(.inbound==$inbound)) as $b
+      ({}; .[$b.user // ""] += [$b.template+" → "+($b.outbound|display)])) as $bindings |
+    def templates($key; $indent):
+      ($bindings[$key] // ["无"]) | map($indent+.) | join("\n");
+    (reduce (.route.rules[]? | select(.inbound==[$inbound])) as $r ({};
+      if ($r | sbctl_managed_domain_rule) then .[""].count+=1
+      elif ($r | sbctl_user_domain_rule) then .[$r.auth_user[0]].count+=1
+      elif ($r | sbctl_user_default_rule) then .[$r.auth_user[0]].out //= $r.outbound
+      else . end)) as $routes |
+    "默认出站：\($base)\n分流规则：\($routes[""].count // 0) 条\n模板：",
+    templates(""; "  "),
+    "\n用户：",
+    ([unique_labels($inbound) as $u |
+      ($routes[$u].out as $out | if $out then $out|display else "跟随入站（\($base)）" end) as $default |
+      "  \($u)\n  默认出站：\($default)\n  分流规则：\($routes[$u].count // 0) 条\n  模板：\n" +
+      templates($u; "    ")] | if length==0 then "  无" else join("\n\n") end)
+  ' "$CONFIG_FILE"
 }
 
 outbound_user_list() {
@@ -139,7 +167,7 @@ _outbound_user_domain_rows() {
     ' "$META_FILE") || return 1
   fi
   jq -r --arg inbound "$inbound" --arg user "$user" --arg scope "$scope" --argjson owned "$owned" "$(_sbctl_scoped_rule_filter)$SBCTL_DISPLAY_JQ"'
-    (if $scope=="display" then display_index else {} end) as $names |
+    (if $scope=="display" or $scope=="direct" then display_index else {} end) as $names |
     (reduce $owned[] as $key ({}; .[$key]=true)) as $templates |
     .route.rules[]? | select(sbctl_scoped_domain($inbound; $user)) |
     (sbctl_rule_key as $key | $templates[$key]==true) as $from_template |
