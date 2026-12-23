@@ -1,0 +1,43 @@
+diff --git a/experimental/v2rayapi/stats.go b/experimental/v2rayapi/stats.go
+index 6f38fdd..bbf268c 100644
+--- a/experimental/v2rayapi/stats.go
++++ b/experimental/v2rayapi/stats.go
+@@ -4,0 +5 @@ import (
++	"encoding/base64"
+@@ -30,0 +32 @@ type StatsService struct {
++	byInbound bool
+@@ -55,0 +58 @@ func NewStatsService(options option.V2RayStatsServiceOptions) *StatsService {
++		byInbound: options.SBCTLByInbound,
+@@ -63,0 +67,9 @@ func NewStatsService(options option.V2RayStatsServiceOptions) *StatsService {
++// sbctl uses independent counters for the same login on different inbounds.
++// Preserve standard V2Ray counter names unless explicitly configured.
++func (s *StatsService) account(inbound, user string) string {
++	if s.byInbound && user != "" {
++		return base64.StdEncoding.EncodeToString([]byte(inbound)) + ":" + base64.StdEncoding.EncodeToString([]byte(user))
++	}
++	return user
++}
++
+@@ -66 +78 @@ func (s *StatsService) RoutedConnection(ctx context.Context, conn net.Conn, meta
+-	user := metadata.User
++	user := s.account(inbound, metadata.User)
+@@ -95 +107 @@ func (s *StatsService) RoutedPacketConnection(ctx context.Context, conn N.Packet
+-	user := metadata.User
++	user := s.account(inbound, metadata.User)
+@@ -124 +136 @@ func (s *StatsService) RoutedFlow(ctx context.Context, metadata adapter.InboundC
+-	user := metadata.User
++	user := s.account(inbound, metadata.User)
+diff --git a/option/experimental.go b/option/experimental.go
+index 5cf6f51..468689d 100644
+--- a/option/experimental.go
++++ b/option/experimental.go
+@@ -50,4 +50,5 @@ type V2RayStatsServiceOptions struct {
+-	Enabled   bool     `json:"enabled,omitempty"`
+-	Inbounds  []string `json:"inbounds,omitempty"`
+-	Outbounds []string `json:"outbounds,omitempty"`
+-	Users     []string `json:"users,omitempty"`
++	SBCTLByInbound bool     `json:"sbctl_by_inbound,omitempty"`
++	Enabled        bool     `json:"enabled,omitempty"`
++	Inbounds       []string `json:"inbounds,omitempty"`
++	Outbounds      []string `json:"outbounds,omitempty"`
++	Users          []string `json:"users,omitempty"`

@@ -14,6 +14,7 @@ import (
 )
 
 func init() {
+	mainCommand.AddCommand(&cobra.Command{Use: "sbctl-stats-version", Args: cobra.NoArgs, Run: func(cmd *cobra.Command, args []string) { cmd.SetOut(os.Stdout); cmd.Println("2") }})
 	mainCommand.AddCommand(&cobra.Command{
 		Use: "sbctl-stats", Short: "Read and reset local sbctl counters", Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {

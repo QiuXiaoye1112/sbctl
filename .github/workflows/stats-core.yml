@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       publish:
-        description: Publish stats-v1.14.10 after tests
+        description: Publish stats-v1.14.10-r2 after tests
         required: true
         default: false
         type: boolean
@@ -29,7 +29,7 @@ jobs:
           bash scripts/build-stats-core.sh upstream amd64
           bash scripts/build-stats-core.sh upstream arm64
           git -C upstream archive --prefix=upstream/ HEAD > source.tar
-          tar rf source.tar packaging/sbctl_stats.go scripts/build-stats-core.sh
+          tar rf source.tar packaging/sbctl_stats.go packaging/scoped-stats.patch scripts/build-stats-core.sh
           gzip -c source.tar > stats-release/source.tar.gz
       - name: Test real user traffic
         run: |
@@ -57,6 +57,6 @@ jobs:
       - env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create stats-v1.14.10 release/* --repo "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" --latest=false --title "sing-box 1.14.10 · sbctl stats" \
-            --notes "Custom Linux build with with_v2ray_api and sbctl-stats. GPL-3.0-or-later. Corresponding source and build script in source.tar.gz."
+          gh release create stats-v1.14.10-r2 release/* --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --latest=false --title "sing-box 1.14.10 r2 · sbctl per-user statistics" \
+            --notes "Custom Linux build with user counters scoped to inbound and username. GPL-3.0-or-later. Corresponding source and build script in source.tar.gz."

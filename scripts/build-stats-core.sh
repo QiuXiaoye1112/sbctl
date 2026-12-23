@@ -10,8 +10,9 @@ version=1.14.10
 out="$PWD/stats-release"
 name="sing-box-$version-linux-$arch-musl"
 mkdir -p "$out/$name"
+git -C "$src" apply --unidiff-zero "$root/packaging/scoped-stats.patch"
+trap 'rm -f "$src/cmd/sing-box/sbctl_stats.go"; git -C "$src" apply --unidiff-zero -R "$root/packaging/scoped-stats.patch"' EXIT
 cp "$root/packaging/sbctl_stats.go" "$src/cmd/sing-box/sbctl_stats.go"
-trap 'rm -f "$src/cmd/sing-box/sbctl_stats.go"' EXIT
 (
  cd "$src"
  CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -p 6 -mod=readonly \
