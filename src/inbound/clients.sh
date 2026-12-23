@@ -163,7 +163,7 @@ rename_client() {
     (.route.rules[]? | select(.inbound==[$tag] and .auth_user==[$old] and
       (sbctl_user_default_rule or sbctl_user_domain_rule)) | .auth_user)=[$new]
   ' "$CONFIG_FILE" >"$tmp" || { rm -f "$tmp"; return 1; }
-  if _apply_user_template_identity_change "$tmp" "$tag" "$old" "$new"; then
+  if UT_FROM_TAG="$tag" UT_FROM_USER="$old" UT_TO_USER="$new" _apply_user_template_identity_change "$tmp" "$tag" "$old" "$new"; then
     info "用户已重命名：${old} -> ${new}"
   else rm -f "$tmp"; return 1; fi
   rm -f "$tmp"

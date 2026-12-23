@@ -732,10 +732,13 @@ traffic_rules_restore_serialized() {
 }
 
 traffic_collect() {
-  traffic_is_enabled || return 0
+  local rc=0
+  if user_traffic_enabled; then user_traffic_command collect || rc=1; fi
+  traffic_is_enabled || return "$rc"
   require_root internal-traffic-collect
   traffic_rules_restore_serialized ||
     { warn "流量采集未完成，现有累计记录已尽量保留。"; return 1; }
+  return "$rc"
 }
 
 traffic_save_counters() {
@@ -1060,7 +1063,7 @@ traffic_timer_install() {
     systemd)
       cat >"$TRAFFIC_SYSTEMD_SERVICE" <<EOF_SERVICE || return 1
 [Unit]
-Description=Collect sbctl per-inbound traffic counters
+Description=Collect sbctl traffic counters
 After=network-online.target
 
 [Service]
@@ -1071,7 +1074,7 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=$(dirname "$TRAFFIC_FILE") $(dirname "$TRAFFIC_LOCK")
+ReadWritePaths=$(dirname "$TRAFFIC_FILE") $(dirname "$TRAFFIC_LOCK") $CONFIG_DIR
 EOF_SERVICE
       cat >"$TRAFFIC_SYSTEMD_TIMER" <<EOF_TIMER || return 1
 [Unit]
@@ -1095,7 +1098,7 @@ EOF_TIMER
       cat >"$TRAFFIC_OPENRC_SERVICE" <<EOF_RC || return 1
 #!/sbin/openrc-run
 name="sbctl traffic collector"
-description="Collect sbctl per-inbound traffic counters"
+description="Collect sbctl traffic counters"
 command="${QUICK_COMMAND}"
 command_args="internal-traffic-watch"
 command_user="root:root"
@@ -1136,7 +1139,10 @@ traffic_timer_remove() {
 }
 
 traffic_runtime_ensure() {
-  traffic_is_enabled || return 0
+  if ! traffic_is_enabled; then
+    user_traffic_enabled || return 0
+    traffic_timer_install; return
+  fi
   traffic_ensure_backend || return 1
   traffic_sync_inventory || return 1
   traffic_rules_restore_serialized || return 1
@@ -1173,7 +1179,7 @@ traffic_enable() {
       traffic_lock_acquire && { traffic_rules_clear || warn "流量规则清理失败，请检查防火墙。"; traffic_lock_release; }
     fi
     if [[ $was_enabled == false ]]; then
-      traffic_timer_remove
+      user_traffic_enabled || traffic_timer_remove
       traffic_set_enabled false || warn "无法回滚流量统计启用状态，请检查状态文件。"
     fi
     warn "流量采集任务安装失败，请检查任务和防火墙状态。"; return 1
@@ -1193,7 +1199,7 @@ internal_traffic_collect() { traffic_collect; }
 internal_traffic_watch() {
   require_root internal-traffic-watch
   trap 'traffic_collect >/dev/null 2>&1 || true; exit 0' INT TERM
-  while traffic_is_enabled; do
+  while traffic_is_enabled || user_traffic_enabled; do
     traffic_collect || true
     sleep "$TRAFFIC_COLLECT_INTERVAL" & wait $!
   done

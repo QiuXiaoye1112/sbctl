@@ -32,7 +32,7 @@ _remove_managed_sing_box_release_binary() {
   local path expected_sha256 actual_sha256
   path=$(_sing_box_meta_get binary)
   expected_sha256=$(_sing_box_meta_get sha256)
-  [[ $(_sing_box_meta_get managed) == true && $(_sing_box_meta_get source) == official-release ]] || {
+  [[ $(_sing_box_meta_get managed) == true && $(_sing_box_meta_get source) =~ ^(official-release|sbctl-stats)$ ]] || {
     warn "sing-box metadata 未确认核心归 sbctl 管理，保留现有 binary。"
     return 1
   }

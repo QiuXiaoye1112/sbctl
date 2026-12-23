@@ -19,6 +19,8 @@ bash tests/unit/inbound-modify.sh
 bash tests/unit/menu-rename.sh
 bash tests/unit/clients.sh
 bash tests/unit/traffic.sh
+bash tests/integration/user-traffic.sh
+bash tests/unit/user-traffic-menu.sh
 bash tests/unit/traffic-rename-disabled.sh
 bash tests/unit/traffic-switch-failure.sh
 bash tests/unit/traffic-timer-rollback.sh

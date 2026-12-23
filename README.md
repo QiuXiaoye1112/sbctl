@@ -23,6 +23,7 @@ BBR 是主机全局开关，sbctl 与 xrayctl 都读取内核当前状态，也�
 - 用户新增、重命名、删除和凭据轮换
 - SOCKS5 / HTTP / 本地地址出站与入站绑定
 - 按认证用户设置默认出站、域名分流和模板
+- 可选用户级流量统计、独立额度、到期解封与手动清零（统计版核心）
 - 按入站设置月度流量额度，超额自动阻断，到期自动恢复
 - 配置候选校验、事务应用和失败回滚
 - Let's Encrypt 域名证书、公网 IP 证书、证书导入
@@ -130,9 +131,50 @@ sbctl restore /path/to/backup.tar.gz
 
 分流依次匹配用户域名规则、入站公共域名规则、用户默认出站、入站默认出站。域名规则优先匹配精确域名，其次匹配更具体的后缀。`unset` 仅取消用户默认出站，`restore` 会清除该用户的默认出站、专属域名规则和模板绑定。模板库中的域名变更会同步到绑定的入站和用户。若自定义终止路由可能与用户规则冲突，sbctl 会提示先检查现有路由配置。
 
-## 月度流量限制
+## 用户流量与额度
 
-新装时自动启用流量限制并启动每分钟一次的采集。进入主菜单第 4 项「流量限制」即可设置入站额度。没有设置额度的入站不限量，同一入站的所有用户共享额度。用量按（上传 + 下载）× 2 估算服务器两段链路的流量。
+安装统计版后，主菜单按 4 进入「流量限制」。按 1 刷新并初始化统计，按 2 管理用户额度。选择入站后按 1 设置或修改、2 重置用户流量、3 取消额度。只有一个用户时自动选中，多个用户时再输入序号。按 0 返回。此功能按需开启，保留原有入站记录与额度。两种限制同时开启时，入站超额仍会阻断整个入站。若只希望按账号限制，请关闭入站限制。
+
+统计版使用固定的 sing-box 1.14.10，支持 Linux AMD64、ARM64。它基于上游源码编译，启用 QUIC、uTLS、ACME、Clash API、V2Ray API 和 purego，增加本机查询命令。它仅包含所选构建功能。安装程序先检查已有配置，无法通过检查时保留旧核心。官方核心仍是普通新装的默认选择。
+
+以 root 运行。在线安装需要仓库先发布 `stats-v1.14.10`，离线核心包可用下面注释中的命令安装。安装或改变限制可能重启 sing-box，请选择合适的时间。
+
+```bash
+sbctl install stats
+# 本地包解压后，在包含 dist 和 stats-release 的目录中用此命令代替上一行
+# SBCTL_STATS_DIR="$PWD/stats-release" bash dist/sbctl install stats
+sbctl traffic user enable
+sbctl traffic user show
+sbctl traffic user set anytls alice 100 15 09:30
+sbctl traffic user collect
+sbctl traffic user remove anytls alice
+sbctl traffic user reset anytls alice --yes
+sbctl traffic user disable
+```
+
+- 支持 AnyTLS、Hysteria2、认证 SOCKS5 和 HTTP。匿名连接不计入账号。跨入站重名时，相关账号暂停采集和封禁，改成唯一名称后恢复。通过 sbctl 改名保留用量，删除账号会删除其用户记录。
+- 上传、下载显示代理载荷，计费用量按（上传 + 下载）× 2 估算，不包含握手和重传。新用户默认不限量，每月 1 日零点重置。设置额度时依次输入入站标签、用户名、GiB、每月重置日及可选本机时间（默认 00:00）。短月取当月最后一天。修改或移除额度保留用量，清零保留额度。
+- 配额超限会在路由前插入仅匹配入站与认证用户的 reject 规则。到期、清零或取消额度时移除。规则变化通过配置事务重启服务，其他连接可能短暂中断。每分钟检查一次，可能超额。跨重置时刻的采样按上一周期处理。采集失败时沿用上一次限制状态。
+- 采集器通过本机 `127.0.0.1:19847` 读取并清空内存计数，结果保存在 traffic.json 的 userTraffic 字段中。API 无认证，请只在可信主机使用，避免向外转发端口或允许不可信客户端代理访问本机服务。手动调用核心查询命令也会清空计数。核心意外重启、采集后落盘失败可能丢失本次未保存的流量。已有 V2Ray API 配置不会被覆盖。
+- 管理脚本可单独更新。已安装统计版时，`sbctl install` 沿用固定版。切回官方核心前先关闭用户统计，再显式指定官方版本。关闭后保留账号记录和额度。
+
+### 维护统计版核心
+
+在 GitHub Actions 手动运行 “Build pinned sing-box with user statistics”。默认只生成构建产物。在 main 分支勾选 publish 才会创建 Release，不会追随上游自动更新。更新版本时同步修改构建脚本的固定提交和版本、工作流、安装器及对应测试。留意上游安全公告。源码包包含上游代码、额外命令和构建脚本。自行构建需要干净的上游 Git 检出、Go 1.26、tar 和 sha256sum。
+
+```bash
+git clone https://github.com/SagerNet/sing-box.git upstream
+git -C upstream checkout b6687472371b340a3eb800beeba34d899c5df659
+bash scripts/build-stats-core.sh upstream amd64
+bash scripts/build-stats-core.sh upstream arm64
+export STATS_CORE="$PWD/stats-release/sing-box-1.14.10-linux-amd64-musl/sing-box"
+bash tests/integration/user-traffic.sh
+bash tests/real-user-stats.sh
+```
+
+## 入站月度流量限制
+
+新装时自动启用流量限制并启动每分钟一次的采集。运行 `sbctl traffic limit menu` 设置入站共享额度。没有设置额度的入站不限量，同一入站的所有用户共享额度。用量按（上传 + 下载）× 2 估算服务器两段链路的流量。
 
 统计使用 sbctl 独立管理的 nftables/iptables 计数表，不修改用户现有规则的内容，也不开放网络管理 API。数据库中的 `daily`、`cycles` 和限额 `usedBytes` 均采用两段链路估算口径；`accountingMultiplier: 2` 标记已迁移的数据库。升级时旧记录只换算一次，额度 `quotaBytes` 不变。计数以入站端口处收到和发出的网络层字节为基础，包含协议握手及传输开销；它不是网卡精确账单，重传和非代理流量可能造成差异。采集任务异常退出时，最多可能丢失尚未落盘的一个采集周期。
 
@@ -140,7 +182,7 @@ sbctl restore /path/to/backup.tar.gz
 
 本周期按两段链路估算的上传和下载合计达到额度时，sbctl 在自有 nftables/iptables 规则中阻断该入站端口，不删除 sing-box 配置，也不影响其他入站；到下一个周期自动解除。判断每分钟执行一次，因此极端情况下可能产生约一个采集周期的少量超额。关闭流量限制会立即解除阻断，但保留各入站的额度、周期和累计值；再次启用时按保留值继续判断。
 
-升级保留已有开关、额度和使用记录。如果旧安装未启用限制，在「流量限制」中选择「启用流量限制」，脚本会自动开启所需的采集。若启用失败，请检查防火墙和定时服务后重试。
+升级保留已有开关、额度和使用记录。如果旧安装未启用限制，运行 `sbctl traffic limit menu` 并选择「启用入站流量限制」，脚本会自动开启所需的采集。若启用失败，请检查防火墙和定时服务后重试。
 
 ## v0.4 可靠性与成熟度设计
 

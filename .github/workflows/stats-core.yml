@@ -1,0 +1,62 @@
+name: Build pinned sing-box with user statistics
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish stats-v1.14.10 after tests
+        required: true
+        default: false
+        type: boolean
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: SagerNet/sing-box
+          ref: b6687472371b340a3eb800beeba34d899c5df659
+          path: upstream
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          cache-dependency-path: upstream/go.sum
+      - name: Build static Linux binaries and archive corresponding source
+        run: |
+          bash scripts/build-stats-core.sh upstream amd64
+          bash scripts/build-stats-core.sh upstream arm64
+          git -C upstream archive --prefix=upstream/ HEAD > source.tar
+          tar rf source.tar packaging/sbctl_stats.go scripts/build-stats-core.sh
+          gzip -c source.tar > stats-release/source.tar.gz
+      - name: Test real user traffic
+        run: |
+          export STATS_CORE="$PWD/stats-release/sing-box-1.14.10-linux-amd64-musl/sing-box"
+          bash tests/integration/user-traffic.sh
+          bash tests/real-user-stats.sh
+          SBCTL_STATS_DIR="$PWD/stats-release" bash tests/sing-box-install.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stats-core
+          path: |
+            stats-release/*.tar.gz
+            stats-release/*.sha256
+  publish:
+    if: inputs.publish && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: stats-core
+          path: release
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create stats-v1.14.10 release/* --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --latest=false --title "sing-box 1.14.10 · sbctl stats" \
+            --notes "Custom Linux build with with_v2ray_api and sbctl-stats. GPL-3.0-or-later. Corresponding source and build script in source.tar.gz."

@@ -157,7 +157,7 @@ _record_sing_box_install() {
     --arg sha256 "$binary_sha256" --arg platform "$platform" --arg now "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" '
     .singBox={
       managed:true,
-      source:"official-release",
+      source:(if ($platform|startswith("stats-")) then "sbctl-stats" else "official-release" end),
       version:$version,
       arch:$arch,
       binary:$binary,
@@ -210,7 +210,7 @@ _migrate_legacy_release_metadata() {
 
 _sing_box_target_is_managed() {
   [[ $(_sing_box_meta_get managed) == true ]] || _migrate_legacy_release_metadata || return 1
-  [[ $(_sing_box_meta_get source) == official-release ]] || return 1
+  [[ $(_sing_box_meta_get source) =~ ^(official-release|sbctl-stats)$ ]] || return 1
   [[ $(_sing_box_meta_get binary) == "$SING_BOX_RELEASE_INSTALL_PATH" ]] || return 1
 }
 
@@ -258,7 +258,21 @@ download_sing_box_release() {
   archive_url="${SING_BOX_RELEASE_DOWNLOAD_BASE}/v${version}/${archive_name}"
   archive="${work_dir}/${archive_name}"
   member="sing-box-${version}-${platform}/sing-box"
-  if ! curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 1 \
+  if [[ ${stats_build:-0} == 1 ]]; then
+    local expected digest
+    archive_url="https://github.com/$PROJECT_REPO/releases/download/stats-v$version/$archive_name"
+    if [[ -n ${SBCTL_STATS_DIR:-} ]]; then
+      cp -- "$SBCTL_STATS_DIR/$archive_name" "$archive" && cp -- "$SBCTL_STATS_DIR/$archive_name.sha256" "$archive.sha256" || return 1
+    else
+      curl -fsSL --proto '=https' --retry 2 --max-time 180 "$archive_url" -o "$archive" &&
+        curl -fsSL --proto '=https' --retry 2 --max-time 30 "$archive_url.sha256" -o "$archive.sha256" ||
+        { error "统计版未发布或下载失败：$archive_url"; return 1; }
+    fi
+    IFS=' ' read -r expected _ <"$archive.sha256" || return 1
+    digest=$(_sing_box_binary_sha256 "$archive") || return 1
+    [[ $expected =~ ^[0-9a-f]{64}$ && $expected == "$digest" ]] || { error "统计版 SHA256 校验失败。"; return 1; }
+    platform="stats-$platform"
+  elif ! curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 1 \
     --connect-timeout 10 --max-time 120 "$archive_url" -o "$archive"; then
     error "sing-box 官方 Release 不存在或下载失败：${archive_url}"
     return 1
@@ -320,15 +334,30 @@ install_sing_box_release() {
   local had_old=0 had_meta=0 had_config=0 old_service_exists=0 old_active=0 old_enabled=0 had_service_definition=0 failed=0 rollback_failed=0
 
   ensure_sing_box_install_target_safe || return 1
+  local stats_build=0
+  if [[ $requested == stats ]] || { [[ -z $requested ]] && [[ $(_sing_box_meta_get source) == sbctl-stats ]]; }; then
+    requested=1.14.10
+    stats_build=1
+  elif user_traffic_enabled; then
+    error "切回官方核心前请先执行 sbctl traffic user disable。"; return 1
+  fi
   version=$(resolve_sing_box_version "$requested") || return 1
   arch=$(detect_sing_box_arch) || return 1
   work_dir=$(create_sing_box_work_dir) || { error "无法创建 sing-box 临时目录。"; return 1; }
   SING_BOX_DOWNLOADED_BINARY=""; SING_BOX_DOWNLOADED_PLATFORM=""
-  info "正在从 SagerNet 官方 GitHub Release 下载 sing-box ${version}（${arch}）…"
+  if ((stats_build)); then
+    [[ $arch == amd64 || $arch == arm64 ]] || { rm -rf -- "$work_dir"; error "统计版仅支持 amd64 和 arm64。"; return 1; }
+    info "正在安装 sbctl 统计版 sing-box ${version}（${arch}）…"
+  else
+    info "正在从 SagerNet 官方 GitHub Release 下载 sing-box ${version}（${arch}）…"
+  fi
   if ! download_sing_box_release "$version" "$arch" "$work_dir"; then rm -rf -- "$work_dir"; return 1; fi
   candidate=$SING_BOX_DOWNLOADED_BINARY
   info "正在校验核心和现有配置…"
   if ! verify_sing_box_binary "$candidate" "$version"; then rm -rf -- "$work_dir"; return 1; fi
+  if ((stats_build)) && ! "$candidate" sbctl-stats --help >/dev/null 2>&1; then
+    rm -rf -- "$work_dir"; error "缺少用户统计命令。"; return 1
+  fi
   if [[ -f $CONFIG_FILE ]] && ! "$candidate" check -c "$CONFIG_FILE" >/dev/null 2>&1; then
     rm -rf -- "$work_dir"; error "新 sing-box 核心无法通过当前配置检查，未替换旧核心。"; return 1
   fi
@@ -538,7 +567,7 @@ install_or_update_sing_box() {
   fi
   if ((fresh)); then
     ( traffic_limits_enable ) || warn "sing-box 已安装，但流量限制未能启动，请在「流量限制」中重新启用。"
-  elif traffic_is_enabled; then
+  elif traffic_is_enabled || user_traffic_enabled; then
     traffic_runtime_ensure || warn "sing-box 已安装，但流量统计运行时恢复失败。"
   fi
   info "安装完成，sing-box 服务正在运行：$("$SING_BOX_BIN" version | sed -n '1p')"

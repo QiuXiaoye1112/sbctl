@@ -544,7 +544,7 @@ rename_inbound() {
     .domainTemplates.managed=[.domainTemplates.managed[]? |
       if .inbound==$old then .inbound=$new else . end]
   ' "$META_FILE" >"$meta_tmp"
-  if apply_candidate_with_meta "$tmp" "$meta_tmp"; then
+  if UT_FROM_TAG="$old" UT_TO_TAG="$new" apply_candidate_with_meta "$tmp" "$meta_tmp"; then
     hy2_hop_sync || { warn "入站已重命名，但端口跳跃规则同步失败，请重试同步。"; rc=1; }
     traffic_after_config_change "$old" "$new" || warn "流量统计记录未能迁移，请在流量限制中刷新。"
     info "入站已重命名：${old} -> ${new}"

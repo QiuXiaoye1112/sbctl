@@ -584,7 +584,7 @@ show_main_inbounds() {
   list_inbounds --menu
 }
 
-traffic_limit_menu() {
+traffic_inbound_menu() {
   local choice enabled refresh_failed=0
   while true; do
     ui_page "月度流量限制" "主菜单"
@@ -597,9 +597,9 @@ traffic_limit_menu() {
       enabled=1
       ui_option 2 "设置 / 修改入站额度"
       ui_option 3 "取消入站额度"
-      ui_option 4 "关闭流量限制"
+      ui_option 4 "关闭入站流量限制"
     else
-      ui_option 4 "启用流量限制"
+      ui_option 4 "启用入站流量限制"
     fi
     ui_footer "返回主菜单"
     read -r -p "  请选择: " choice || { cancel_input; return 0; }
@@ -662,7 +662,12 @@ sbctl - sing-box Linux 管理器
   sbctl enable|disable               开关开机自启
   sbctl logs [行数]                  查看日志
   sbctl traffic                      查看入站月度额度与已用流量
-  sbctl traffic limit show|enable|disable
+  sbctl install stats                安装固定版统计核心
+  sbctl traffic user show|enable|disable|collect
+  sbctl traffic user set TAG USER GB DAY [HH:MM]
+  sbctl traffic user remove TAG USER
+  sbctl traffic user reset TAG USER --yes
+  sbctl traffic limit show|enable|disable|menu
   sbctl traffic limit set <标签> <GB> <重置日> [HH:MM]
   sbctl traffic limit remove <标签>
 
@@ -736,10 +741,12 @@ dispatch() {
     logs) service_logs "${1:-100}";;
     traffic)
       case ${1:-limit} in
+        user) shift; user_traffic_command "$@";;
         collect|refresh) traffic_collect;;
         limit)
           case ${2:-show} in
             show) traffic_limits_show;;
+            menu) traffic_inbound_menu;;
             enable|start) traffic_limits_enable;;
             disable|stop) traffic_limits_disable;;
             set) traffic_limit_set "${3-}" "${4-}" "${5-}" "${6-}";;

@@ -46,6 +46,14 @@ validate_candidate() {
 
 # Transactional config+meta apply.
 apply_candidate_with_meta() {
+  if [[ -s $TRAFFIC_FILE ]] && jq -e '.userTraffic!=null' "$TRAFFIC_FILE" >/dev/null; then
+    user_traffic_transaction "$1" "${2-}" "${3:-0}" config
+  else
+    apply_config_transaction "$@"
+  fi
+}
+
+apply_config_transaction() {
   local candidate=$1 meta_candidate=${2:-} update_listeners=${3:-0}
   local cfg_rollback meta_rollback old_active=0 had_meta=0 failed=0 traffic_locked=0
   local old_hop_rows="" new_hop_rows="" hop_changed=0
@@ -70,14 +78,14 @@ apply_candidate_with_meta() {
   fi
   [[ ! -f $META_FILE ]] || had_meta=1
   if ((update_listeners)) && traffic_is_enabled; then
-    if ! traffic_lock_acquire; then
+    if [[ -z ${4-} ]] && ! traffic_lock_acquire; then
       rm -f "$cfg_rollback" "$meta_rollback"
       warn "另一个流量采集任务正在运行。"
       return 1
     fi
     traffic_locked=1
     if ! traffic_save_counters; then
-      traffic_lock_release
+      [[ -n ${4-} ]] || traffic_lock_release
       rm -f "$cfg_rollback" "$meta_rollback"
       error "旧流量未能保存，已取消监听变更。"
       return 1
@@ -96,6 +104,7 @@ apply_candidate_with_meta() {
   fi
   if ((failed == 0 && old_active)) && ! restart_service_checked; then failed=1; fi
   if ((failed == 0 && traffic_locked)) && ! traffic_update_file '{}' false; then failed=1; fi
+  if ((failed == 0)) && [[ -n ${4-} ]] && ! user_traffic_commit "$4"; then failed=1; fi
   if ((failed)); then
     error "状态应用失败，正在回滚 config/meta。"
     install -m 600 "$cfg_rollback" "$CONFIG_FILE" || true
@@ -104,11 +113,11 @@ apply_candidate_with_meta() {
     if ((traffic_locked)); then traffic_rules_restore || warn "原流量规则恢复失败。"; fi
     if ((old_active)); then service_restart >/dev/null 2>&1 || true; fi
     rm -f "$cfg_rollback" "$meta_rollback"
-    ((traffic_locked == 0)) || traffic_lock_release
+    ((traffic_locked == 0)) || [[ -n ${4-} ]] || traffic_lock_release
     return 1
   fi
   rm -f "$cfg_rollback" "$meta_rollback"
-  ((traffic_locked == 0)) || traffic_lock_release
+  ((traffic_locked == 0)) || [[ -n ${4-} ]] || traffic_lock_release
   if ((old_active)); then
     info "配置已应用。"
   else
@@ -211,7 +220,7 @@ normalize_config_tags() {
 backup_all() {
   require_root backup; ensure_config; init_meta
   local target=${1:-${BACKUP_DIR}/sbctl-$(timestamp).tar.gz} paths=("${CONFIG_FILE#/}" "${META_FILE#/}")
-  traffic_is_enabled && traffic_collect || true
+  { traffic_is_enabled || user_traffic_enabled; } && traffic_collect || true
   if [[ ! -e $BACKUP_DIR ]]; then
     mkdir -p "$BACKUP_DIR" || return 1
     : >"$BACKUP_DIR/.sbctl-owned" || return 1
@@ -252,7 +261,7 @@ restore_backup() {
     rm -rf "$temp"; die "备份流量记录无效。"
   fi
   confirm "恢复会覆盖当前配置、元数据和托管证书，继续？" N || { rm -rf "$temp"; return; }
-  if traffic_is_enabled; then traffic_collect || true; traffic_runtime_stop || { rm -rf "$temp"; return 1; }; fi
+  if traffic_is_enabled || user_traffic_enabled; then traffic_collect || true; traffic_runtime_stop || { rm -rf "$temp"; return 1; }; fi
   snapshot="$temp/.current"; mkdir -p "$snapshot"; cp -a "$CONFIG_FILE" "$snapshot/config.json"
   [[ ! -f $META_FILE ]] || { cp -a "$META_FILE" "$snapshot/meta.json"; had_meta=1; }
   [[ ! -d $CERT_DIR ]] || { cp -a "$CERT_DIR" "$snapshot/certs"; had_certs=1; }

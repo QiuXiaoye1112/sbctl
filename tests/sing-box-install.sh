@@ -346,3 +346,21 @@ done
   src/service.sh src/uninstall.sh
 
 printf 'sing-box official Release lifecycle tests passed.\n'
+
+if [[ -n ${SBCTL_STATS_DIR:-} ]]; then
+  (
+    prepare_case stats-install
+    mock_successful_service
+    install_sing_box_release stats
+    jq -e '.singBox.source=="sbctl-stats" and .singBox.version=="1.14.10"' "$META_FILE"
+    "$SING_BOX_RELEASE_INSTALL_PATH" sbctl-stats --help >/dev/null
+    install_sing_box_release
+    _sing_box_target_is_managed
+    mkdir "$TEST_ROOT/corrupted"
+    cp "$SBCTL_STATS_DIR"/*amd64*.tar.gz* "$TEST_ROOT/corrupted/"
+    SBCTL_STATS_DIR="$TEST_ROOT/corrupted"
+    printf 'bad\n' > "$SBCTL_STATS_DIR/sing-box-1.14.10-linux-amd64-musl.tar.gz.sha256"
+    if install_sing_box_release stats; then fail 'bad stats digest accepted'; fi
+    _sing_box_target_is_managed
+  )
+fi

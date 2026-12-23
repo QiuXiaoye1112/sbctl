@@ -70,6 +70,7 @@ SBCTL_MODULES=(
   "user-routing"
   "share"
   "traffic"
+  "user-traffic"
   "certificate/lifecycle"
   "certificate/cloudflare"
   "certificate/certbot"
