@@ -260,7 +260,7 @@ download_sing_box_release() {
   member="sing-box-${version}-${platform}/sing-box"
   if [[ ${stats_build:-0} == 1 ]]; then
     local expected digest
-    archive_url="https://github.com/$PROJECT_REPO/releases/download/stats-v$version/$archive_name"
+    archive_url="https://github.com/$PROJECT_REPO/releases/download/stats-v$version-r2/$archive_name"
     if [[ -n ${SBCTL_STATS_DIR:-} ]]; then
       cp -- "$SBCTL_STATS_DIR/$archive_name" "$archive" && cp -- "$SBCTL_STATS_DIR/$archive_name.sha256" "$archive.sha256" || return 1
     else
@@ -355,7 +355,7 @@ install_sing_box_release() {
   candidate=$SING_BOX_DOWNLOADED_BINARY
   info "正在校验核心和现有配置…"
   if ! verify_sing_box_binary "$candidate" "$version"; then rm -rf -- "$work_dir"; return 1; fi
-  if ((stats_build)) && ! "$candidate" sbctl-stats --help >/dev/null 2>&1; then
+  if ((stats_build)) && ! stats_core_supported "$candidate"; then
     rm -rf -- "$work_dir"; error "缺少用户统计命令。"; return 1
   fi
   if [[ -f $CONFIG_FILE ]] && ! "$candidate" check -c "$CONFIG_FILE" >/dev/null 2>&1; then
@@ -557,18 +557,49 @@ install_quick_command() {
   [[ $LIB_DIR != /usr/local/lib/sbctl ]] || meta_resource_register libDir "$LIB_DIR"
 }
 
+stats_core_supported() {
+  [[ -x $1 && $("$1" sbctl-stats-version 2>/dev/null) == 2 ]]
+}
+
+# Re-running the bootstrap upgrades pre-scoped cores once. Do not restart a
+# current core or override a user's explicit decision to turn statistics off.
+upgrade_installed_core() {
+  ensure_dependencies install
+  refresh_binary_path
+  case $(detect_sing_box_arch) in
+    amd64|arm64)
+      if ! stats_core_supported "$SING_BOX_BIN"; then
+        install_or_update_sing_box stats
+        return
+      fi
+      if ! jq -e '.userTraffic!=null' "$TRAFFIC_FILE" >/dev/null 2>&1 ||
+         { user_traffic_enabled && ! jq -e '.userTraffic.api.stats.sbctl_by_inbound' "$TRAFFIC_FILE" >/dev/null; }; then
+        user_traffic_command enable
+        return
+      fi;;
+  esac
+  traffic_migrate_legacy || return 1
+  info "sbctl 管理脚本已更新。"
+}
+
 install_or_update_sing_box() {
   ensure_dependencies install
-  local diagnostic_seq=${SBCTL_DIAGNOSTIC_SEQ:-0} fresh=0
-  if [[ ! -e $CONFIG_FILE && ! -e $TRAFFIC_FILE ]]; then fresh=1; fi
-  if ! install_sing_box_release "${1-}"; then
+  local diagnostic_seq=${SBCTL_DIAGNOSTIC_SEQ:-0} requested=${1-}
+  if [[ -z $requested ]]; then
+    case $(detect_sing_box_arch) in amd64|arm64) requested=stats;; esac
+  fi
+  if user_traffic_enabled && service_is_active; then
+    (traffic_lock_acquire && { user_traffic_sample || warn "更新前最后一次采样失败。"; traffic_lock_release; }) || return 1
+  fi
+  if ! install_sing_box_release "$requested"; then
     warn_if_no_diagnostic "$diagnostic_seq" "sing-box 核心安装或更新失败。"
     return 1
   fi
-  if ((fresh)); then
-    ( traffic_limits_enable ) || warn "sing-box 已安装，但流量限制未能启动，请在「流量限制」中重新启用。"
-  elif traffic_is_enabled || user_traffic_enabled; then
-    traffic_runtime_ensure || warn "sing-box 已安装，但流量统计运行时恢复失败。"
+  if [[ $requested == stats ]] && ! jq -e '.userTraffic.enabled==false' "$TRAFFIC_FILE" >/dev/null 2>&1; then
+    user_traffic_command enable || { warn "核心已安装，用户统计初始化失败，请检查服务后重新运行安装器。"; return 1; }
+  else
+    traffic_migrate_legacy || return 1
+    traffic_timer_remove || return 1
   fi
   info "安装完成，sing-box 服务正在运行：$("$SING_BOX_BIN" version | sed -n '1p')"
 }

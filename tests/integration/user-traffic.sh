@@ -26,6 +26,7 @@ restart_service_checked() { service_restart; }
 if [[ -z ${STATS_CORE:-} ]]; then
   cat >"$SING_BOX_BIN" <<'FAKE'
 #!/bin/sh
+if [ "$1" = sbctl-stats-version ]; then echo 2; exit; fi
 if [ "$1" = sbctl-stats ]; then
   [ -z "$FAIL_API" ] || exit 1
   echo "$SAMPLE"
@@ -47,7 +48,7 @@ if [[ -n ${STATS_CORE:-} ]]; then
   request() { curl --noproxy "" -fsS --max-time 3 --proxy "socks5://$1@127.0.0.1:19671" http://127.0.0.1:19672/db >/dev/null; }
   request alice:abc
 else
-  export SAMPLE='{"user>>>alice>>>traffic>>>uplink":11,"user>>>alice>>>traffic>>>downlink":23}'
+  export SAMPLE='{"user>>>cw==:YWxpY2U=>>>traffic>>>uplink":11,"user>>>cw==:YWxpY2U=>>>traffic>>>downlink":23}'
 fi
 traffic_collect
 export SAMPLE='{}'
@@ -56,6 +57,19 @@ jq -e '.route.rules[0].auth_user==["alice"]' "$CONFIG_FILE"
 if [[ -n ${STATS_CORE:-} ]]; then
   if request alice:abc 2>/dev/null; then exit 1; fi
   request bob:xyz
+  jq '.inbounds+=[{type:"socks",tag:"other",listen:"127.0.0.1",listen_port:19673,users:[{username:"alice",password:"xyz"}]}]' "$CONFIG_FILE" >"$tmpdir/dup"
+  apply_candidate "$tmpdir/dup"
+  user_traffic_command set other alice 1 10 12:00
+  jq -e '.userTraffic.accounts[2]|.up==0 and .down==0 and (.duplicate|not)' "$TRAFFIC_FILE"
+  if request alice:abc 2>/dev/null; then exit 1; fi
+  other_request() { curl --noproxy "" -fsS --max-time 3 --proxy socks5://alice:xyz@127.0.0.1:19673 http://127.0.0.1:19672/db >/dev/null; }
+  other_request
+  traffic_collect
+  jq -e '.userTraffic.accounts[2]|.up>0 and .down>0 and (.blocked|not)' "$TRAFFIC_FILE"
+  jq -e '.route.rules|length==1 and .[0].inbound==["s"]' "$CONFIG_FILE"
+  user_traffic_command reset other alice --yes
+  jq -e '.userTraffic.accounts | .[0].blocked and .[0].up>0 and .[2].up==0' "$TRAFFIC_FILE"
+  other_request
 else
   if FAIL_API=1 traffic_collect; then exit 1; fi
   jq -e '.userTraffic.accounts[0].blocked' "$TRAFFIC_FILE"
@@ -65,8 +79,8 @@ else
   rename_client s renamed alice
   jq '.inbounds+=[{type:"http",tag:"another",users:[{username:"alice",password:"secret"}]}]' "$CONFIG_FILE" >"$tmpdir/dup"
   apply_candidate "$tmpdir/dup"
-  jq -e '.userTraffic.accounts[0]|.duplicate and (.blocked|not)' "$TRAFFIC_FILE"
-  jq -e '.route.rules==[] and .experimental.v2ray_api.stats.users==["bob"]' "$CONFIG_FILE"
+  jq -e '.userTraffic.accounts[0]|(.duplicate|not) and .blocked' "$TRAFFIC_FILE"
+  jq -e '(.route.rules|length)==1 and (.experimental.v2ray_api.stats.users|unique|length)==3' "$CONFIG_FILE"
   jq 'del(.inbounds[1])' "$CONFIG_FILE" >"$tmpdir/unique"
   apply_candidate "$tmpdir/unique"
   jq -e '.userTraffic.accounts[0].blocked' "$TRAFFIC_FILE"
@@ -79,7 +93,7 @@ fi
 SBCTL_TRAFFIC_NOW='2026-01-31 13:00:00'
 traffic_collect
 jq -e '.userTraffic.accounts[0]|(.blocked|not) and .up==0 and .next=="2026-02-28 13:00:00"' "$TRAFFIC_FILE"
-if [[ -n ${STATS_CORE:-} ]]; then request alice:abc; fi
+if [[ -n ${STATS_CORE:-} ]]; then request alice:abc; other_request; fi
 user_traffic_command reset s alice --yes
 user_traffic_command remove s alice
 user_traffic_command disable

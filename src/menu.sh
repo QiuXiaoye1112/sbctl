@@ -584,43 +584,6 @@ show_main_inbounds() {
   list_inbounds --menu
 }
 
-traffic_inbound_menu() {
-  local choice enabled refresh_failed=0
-  while true; do
-    ui_page "月度流量限制" "主菜单"
-    if ((refresh_failed)); then warn "流量刷新未完成，请查看当前记录或重试。"; fi
-    traffic_limits_show --menu || true
-    ui_section "额度操作"
-    enabled=0
-    ui_option 1 "刷新流量"
-    if traffic_limits_are_enabled; then
-      enabled=1
-      ui_option 2 "设置 / 修改入站额度"
-      ui_option 3 "取消入站额度"
-      ui_option 4 "关闭入站流量限制"
-    else
-      ui_option 4 "启用入站流量限制"
-    fi
-    ui_footer "返回主菜单"
-    read -r -p "  请选择: " choice || { cancel_input; return 0; }
-    refresh_failed=0
-    case $choice in
-      1) info "正在刷新流量…"; ( traffic_collect ) || refresh_failed=1;;
-      2)
-        if ((enabled)); then run_menu_action traffic_limit_set; else warn "无效选项。"; fi
-        pause;;
-      3)
-        if ((enabled)); then run_menu_action traffic_limit_remove; else warn "无效选项。"; fi
-        pause;;
-      4)
-        if ((enabled)); then run_menu_action traffic_limits_disable; else run_menu_action traffic_limits_enable; fi
-        pause;;
-      0) return 0;;
-      *) warn "无效选项。"; pause;;
-    esac
-  done
-}
-
 main_menu() {
   ensure_config 2>/dev/null || true
   local choice
@@ -661,16 +624,12 @@ sbctl - sing-box Linux 管理器
   sbctl start|stop|restart           服务控制
   sbctl enable|disable               开关开机自启
   sbctl logs [行数]                  查看日志
-  sbctl traffic                      查看入站月度额度与已用流量
+  sbctl traffic                      查看用户流量与额度
   sbctl install stats                安装固定版统计核心
   sbctl traffic user show|enable|disable|collect
   sbctl traffic user set TAG USER GB DAY [HH:MM]
   sbctl traffic user remove TAG USER
   sbctl traffic user reset TAG USER --yes
-  sbctl traffic limit show|enable|disable|menu
-  sbctl traffic limit set <标签> <GB> <重置日> [HH:MM]
-  sbctl traffic limit remove <标签>
-
   sbctl inbound list                 列出入站
   sbctl inbound add                  新增入站
   sbctl inbound show <标签>          查看入站 JSON
@@ -740,20 +699,10 @@ dispatch() {
     start|stop|restart|enable|disable) service_action "$cmd";;
     logs) service_logs "${1:-100}";;
     traffic)
-      case ${1:-limit} in
+      case ${1:-show} in
+        show) user_traffic_command show;;
         user) shift; user_traffic_command "$@";;
         collect|refresh) traffic_collect;;
-        limit)
-          case ${2:-show} in
-            show) traffic_limits_show;;
-            menu) traffic_inbound_menu;;
-            enable|start) traffic_limits_enable;;
-            disable|stop) traffic_limits_disable;;
-            set) traffic_limit_set "${3-}" "${4-}" "${5-}" "${6-}";;
-            remove|delete) traffic_limit_remove "${3-}";;
-            *) die "未知 traffic limit 子命令：${2}";;
-          esac
-          ;;
         *) die "未知 traffic 子命令：${1}";;
       esac
       ;;
@@ -842,6 +791,7 @@ dispatch() {
     bbr) toggle_bbr;;
     internal-hy2-hop-restore) internal_hy2_hop_restore;;
     internal-hy2-hop-clear) internal_hy2_hop_clear;;
+    internal-upgrade) upgrade_installed_core;;
     internal-traffic-collect) internal_traffic_collect;;
     internal-traffic-watch) internal_traffic_watch;;
     *) error "未知命令：$cmd"; show_help; return 2;;

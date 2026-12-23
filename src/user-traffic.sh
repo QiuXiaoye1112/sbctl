@@ -14,7 +14,7 @@ user_traffic_sample() {
     $db[0] | .userTraffic.lastSample=$now |
     .userTraffic.accounts |= map(
       if .duplicate then . else
-        ("user>>>"+.name+">>>traffic>>>") as $key |
+        ("user>>>"+(.counter // .name)+">>>traffic>>>") as $key |
         .up+=($stats[$key+"uplink"] // 0) |
         .down+=($stats[$key+"downlink"] // 0)
       end)
@@ -47,11 +47,12 @@ user_traffic_plan() {
     else . end] as $old |
     [$cfg[0].inbounds[] | .tag as $t | .users[]? | (.username // .name) as $u |
       select(($u|type)=="string" and $u!="") | {tag:$t,name:$u}] as $users |
-    ($users|group_by(.name)|map({key:.[0].name,value:length})|from_entries) as $counts |
+    ($users|group_by([.tag,.name])|map({key:([.[0].tag,.[0].name]|tojson),value:length})|from_entries) as $counts |
     ($old|INDEX([.tag,.name]|tojson)) as $index |
     .accounts=[$users[] |
       ($index[[.tag,.name]|tojson] // (. + {up:0,down:0,quota:0,day:1,clock:"00:00:00"})) |
-      .duplicate=($counts[.name]>1) |
+      .duplicate=($counts[[.tag,.name]|tojson]>1) |
+      .counter=((.tag|@base64)+":"+(.name|@base64)) |
       if .next==null or .next<=$now then .up=0 | .down=0 | .start=(.next // $now) | .next=upcoming else . end |
       if target then
         if $op=="set" then (if .quota==0 then .start=$now else . end) | .quota=$quota | .day=$day | .clock=$clock | .next=upcoming
@@ -59,10 +60,10 @@ user_traffic_plan() {
         elif $op=="remove" then .quota=0 else . end
       else . end] |
     if (["set","remove","reset"]|index($op)) and ([.accounts[]|select(target and (.duplicate|not))]|length)!=1
-      then error("账号不存在或跨入站重名") else . end |
+      then error("账号不存在或同一入站内重名") else . end |
     .enabled as $enabled |
     .accounts |= map(.blocked=($enabled and (.duplicate|not) and .quota>0 and (.up+.down)*2>=.quota)) |
-    .api=(if $enabled then {listen:"127.0.0.1:19847",stats:{enabled:true,users:([.accounts[]|select(.duplicate|not)|.name]|sort)}} else null end)
+    .api=(if $enabled then {listen:"127.0.0.1:19847",stats:{enabled:true,sbctl_by_inbound:true,users:([.accounts[]|select(.duplicate|not)|.counter]|sort)}} else null end)
   ' "$TRAFFIC_FILE"
 }
 
@@ -139,7 +140,7 @@ user_traffic_command() {
     show) user_traffic_show; return;;
     enable)
       refresh_binary_path
-      "$SING_BOX_BIN" sbctl-stats --help >/dev/null 2>&1 || { warn "请先运行 sbctl install stats 安装统计版核心。"; return 1; }
+      stats_core_supported "$SING_BOX_BIN" || { warn "请先运行 sbctl install stats 安装统计版核心。"; return 1; }
       ensure_config; traffic_init_file || return 1
       if ! user_traffic_enabled && jq -e '.experimental.v2ray_api!=null' "$CONFIG_FILE" >/dev/null; then
         warn "已有 V2Ray API，拒绝覆盖。"; return 1
@@ -163,11 +164,12 @@ user_traffic_command() {
   if [[ $op == enable ]] && ! traffic_timer_install; then
     if ((previously_enabled == 0)); then
       user_traffic_transaction "$CONFIG_FILE" "" 0 disable || warn "无法撤销用户统计，请检查服务。"
-      traffic_is_enabled || traffic_timer_remove || true
+      traffic_timer_remove || true
     fi
     warn "用户采集任务安装失败。"; return 1
   fi
-  if [[ $op == disable ]] && ! traffic_is_enabled; then traffic_timer_remove || return 1; fi
+  if [[ $op == disable ]]; then traffic_timer_remove || return 1; fi
+  if [[ $op == enable ]]; then traffic_migrate_legacy || return 1; fi
   if [[ $op != collect && ${traffic_interactive:-0} != 1 ]]; then user_traffic_show; fi
 }
 
@@ -291,13 +293,10 @@ traffic_limit_menu() {
     if [[ -r $TRAFFIC_FILE ]]; then
       last=$(jq -r '.userTraffic.lastSample // empty' "$TRAFFIC_FILE") || last=""
       [[ -z $last ]] || ui_field "上次用户流量采集" "$last"
-      if jq -e '.limitsEnabled and any(.inbounds[]?; .limit.enabled)' "$TRAFFIC_FILE" >/dev/null; then
-        warn "入站共享额度仍生效，可用 sbctl traffic limit menu 管理。"
-      fi
     fi
     traffic_user_overview || true
     if ! user_traffic_enabled; then
-      if "$SING_BOX_BIN" sbctl-stats --help >/dev/null 2>&1; then
+      if stats_core_supported "$SING_BOX_BIN"; then
         info "选择「刷新流量」初始化用户统计，可能重启 sing-box。"
       else info "用户统计需要统计版核心，请先运行 sbctl install stats。"; fi
     fi
@@ -307,7 +306,7 @@ traffic_limit_menu() {
     case $choice in
       1)
         info "正在刷新流量…"
-        if ! user_traffic_enabled && "$SING_BOX_BIN" sbctl-stats --help >/dev/null 2>&1; then
+        if ! user_traffic_enabled && stats_core_supported "$SING_BOX_BIN"; then
           ( user_traffic_command enable ) || refresh_failed=1
         fi
         ( traffic_collect ) || refresh_failed=1;;
@@ -320,7 +319,7 @@ traffic_limit_menu() {
 
 traffic_user_edit() {
   local choice=$1 tag=$2 label=$3 gb day clock now traffic_interactive=1
-  if [[ $4 == true ]]; then warn "账号名称在多个入站重复，请先重命名其中一个账号。"; return 0; fi
+  if [[ $4 == true ]]; then warn "同一入站内账号名称重复，请先重命名其中一个账号。"; return 0; fi
   case $choice in
     1)
       while true; do

@@ -63,9 +63,8 @@ chmod +x "$CASE_DIR/core"
 printf 'existing config\n' >"$CASE_DIR/config"
 printf 'untouched\n' >"$SBCTL_INSTALL_TEST_LOG"
 bash ./install.sh >"$CASE_DIR/update.out"
-[[ $(<"$SBCTL_INSTALL_TEST_LOG") == untouched ]]
+[[ $(<"$SBCTL_INSTALL_TEST_LOG") == internal-upgrade ]]
 [[ $(<"$CASE_DIR/core") == 'existing core' && $(<"$CASE_DIR/config") == 'existing config' ]]
-grep -Fq '管理脚本已更新' "$CASE_DIR/update.out"
 bash -s -- stats < ./install.sh >/dev/null
 [[ $(<"$SBCTL_INSTALL_TEST_LOG") == 'install stats' ]]
 bash ./install.sh 1.2.3 >/dev/null
@@ -87,8 +86,7 @@ sh "$CASE_DIR/alpine-install.sh" >/dev/null
 [[ $(<"$SBCTL_INSTALL_TEST_LOG") == 'install ' || $(<"$SBCTL_INSTALL_TEST_LOG") == 'install' ]]
 printf 'untouched\n' >"$SBCTL_INSTALL_TEST_LOG"
 sh "$CASE_DIR/alpine-install.sh" >"$CASE_DIR/alpine-update.out"
-[[ $(<"$SBCTL_INSTALL_TEST_LOG") == untouched ]]
-grep -Fq '管理脚本已更新' "$CASE_DIR/alpine-update.out"
+[[ $(<"$SBCTL_INSTALL_TEST_LOG") == internal-upgrade ]]
 grep -Fq '运行 sbctl 打开管理菜单' "$CASE_DIR/alpine-update.out"
 rm "$SBCTL_CONFIG_FILE"
 sh "$CASE_DIR/alpine-install.sh" >"$CASE_DIR/alpine-retry.out"

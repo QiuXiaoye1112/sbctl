@@ -362,7 +362,6 @@ delete_inbound() {
   ' "$META_FILE" >"$meta_tmp"
   if apply_candidate_with_meta "$tmp" "$meta_tmp"; then
     hy2_hop_sync || { warn "入站已删除，但端口跳跃规则同步失败，请重试同步。"; rc=1; }
-    traffic_after_config_change "$tag" || warn "流量统计规则未能同步，请在流量限制中刷新。"
     info "已删除入站 ${tag}。"
   else
     rc=$?
@@ -546,7 +545,6 @@ rename_inbound() {
   ' "$META_FILE" >"$meta_tmp"
   if UT_FROM_TAG="$old" UT_TO_TAG="$new" apply_candidate_with_meta "$tmp" "$meta_tmp"; then
     hy2_hop_sync || { warn "入站已重命名，但端口跳跃规则同步失败，请重试同步。"; rc=1; }
-    traffic_after_config_change "$old" "$new" || warn "流量统计记录未能迁移，请在流量限制中刷新。"
     info "入站已重命名：${old} -> ${new}"
   else
     rc=$?

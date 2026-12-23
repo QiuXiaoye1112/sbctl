@@ -42,7 +42,7 @@ jobs:
         run: bash tests/integration/user-routing.sh
       - name: Real 1.13 TCP Happy Eyeballs fallback
         run: sudo --preserve-env=SBCTL_REAL_SING_BOX_BIN,SBCTL_EXPECT_SING_BOX_SERIES bash tests/outbound-fallback-tcp.sh
-      - name: Real Hysteria2 shared listeners, hopping ranges and quotas
+      - name: Real Hysteria2 shared listeners and hopping ranges
         run: |
           sudo --preserve-env=SBCTL_REAL_SING_BOX_BIN bash tests/real-hy2-hop.sh
           sudo --preserve-env=SBCTL_REAL_SING_BOX_BIN bash tests/real-hy2-ip-bind.sh
@@ -116,3 +116,30 @@ jobs:
             bash tests/maturity.sh
             bash tests/alpine-release-real.sh
           '
+
+  stats-systemd:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'QiuXiaoye1112/sbctl'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install the default release and verify systemd collection
+        run: |
+          set -Eeuo pipefail
+          url="https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA/dist/sbctl"
+          sudo env SBCTL_DIST_URL="$url" bash install.sh
+          sudo systemctl is-active sing-box
+          sudo systemctl is-enabled sbctl-traffic-collect.timer
+          sudo systemctl is-active sbctl-traffic-collect.timer
+          sudo systemctl start sbctl-traffic-collect.service
+          sudo jq -e '.userTraffic.enabled and .userTraffic.api.stats.sbctl_by_inbound and (.userTraffic.lastSample|length)>0' /var/lib/sbctl/traffic.json
+          pid=$(systemctl show sing-box -p MainPID --value)
+          sudo env SBCTL_DIST_URL="$url" bash install.sh
+          test "$pid" = "$(systemctl show sing-box -p MainPID --value)"
+      - name: Verify scoped accounts on the published binary
+        run: |
+          sudo systemctl stop sbctl-traffic-collect.timer sing-box
+          export STATS_CORE=/usr/local/bin/sing-box
+          bash tests/integration/user-traffic.sh
+          bash tests/real-user-stats.sh

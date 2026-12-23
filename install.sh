@@ -54,7 +54,7 @@ mv -f "$staged" "$TARGET"
 staged=""
 ln -sfn "$TARGET" "$SYMLINK"
 if [[ $mode == update ]]; then
-  info "sbctl 管理脚本已更新，sing-box 核心未重启。"
+  SBCTL_COMMAND_PATH="$TARGET" SBCTL_SYMLINK_PATH="$SYMLINK" bash "$TARGET" internal-upgrade || die "更新未完成，请检查上方错误后重试。"
 else
   info "正在安装或修复 sing-box 核心和服务…"
   SBCTL_COMMAND_PATH="$TARGET" SBCTL_SYMLINK_PATH="$SYMLINK" "$TARGET" install "${1-}" \

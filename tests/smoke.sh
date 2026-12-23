@@ -20,7 +20,9 @@ trap 'rm -rf "$MOCK"' EXIT
 cat >"$MOCK/sing-box" <<'SH'
 #!/usr/bin/env bash
 set -e
-if [[ ${1-} == version ]]; then
+if [[ ${1-} == sbctl-stats-version ]]; then echo 2
+elif [[ ${1-} == sbctl-stats ]]; then echo "{}"
+elif [[ ${1-} == version ]]; then
   echo 'sing-box version 1.13.12'
 elif [[ ${1-} == generate && ${2-} == uuid ]]; then
   echo '11111111-1111-4111-8111-111111111111'
@@ -64,23 +66,16 @@ bash -c '
     create_service_definition
     install_quick_command
   }
-  traffic_ensure_backend() { :; }
-  traffic_backend() { printf nft; }
-  traffic_backend_conflicts() { return 1; }
-  traffic_rules_restore_serialized() { :; }
   traffic_timer_install() { touch "$TRAFFIC_FILE.timer"; }
+  traffic_timer_remove() { rm -f "$TRAFFIC_FILE.timer"; }
+  service_is_active() { return 1; }
   install_or_update_sing_box
-  traffic_is_enabled
-  traffic_limits_are_enabled
+  user_traffic_enabled
   [[ -f $TRAFFIC_FILE.timer ]]
-  traffic_limits_disable
-  traffic_runtime_ensure() { :; }
-  install_or_update_sing_box
-  if traffic_limits_are_enabled; then exit 1; fi
-  traffic_set_enabled false
-  traffic_limits_enable
-  traffic_is_enabled
-  traffic_limits_are_enabled
+  user_traffic_command disable
+  if user_traffic_enabled; then exit 1; fi
+  user_traffic_command enable
+  user_traffic_enabled
   [[ -x $QUICK_COMMAND ]]
   [[ -L $QUICK_SYMLINK ]]
   [[ -s $CONFIG_FILE ]]
@@ -209,7 +204,7 @@ bash -c '
   restore_backup "$archive"
   [[ $(jq -r ".inbounds[\"backup-tag\"].host" "$META_FILE") == backup.example ]]
   [[ -f $CERT_DIR/kept.crt && ! -e $CERT_DIR/stale.crt ]]
-  [[ $(jq -r ".inbounds.test.daily[\"2026-08-24\"]" "$TRAFFIC_FILE") == 4096 ]]
+  [[ $(jq -r ".legacyInbound.inbounds.test.daily[\"2026-08-24\"]" "$TRAFFIC_FILE") == 4096 ]]
 '
 
 run_generated_case() {

@@ -21,10 +21,6 @@ bash tests/unit/clients.sh
 bash tests/unit/traffic.sh
 bash tests/integration/user-traffic.sh
 bash tests/unit/user-traffic-menu.sh
-bash tests/unit/traffic-rename-disabled.sh
-bash tests/unit/traffic-switch-failure.sh
-bash tests/unit/traffic-timer-rollback.sh
-bash tests/unit/traffic-iptables-rollback.sh
 bash tests/unit/uninstall-failure.sh
 bash tests/integration/state-transaction.sh
 bash tests/integration/restore-safety.sh

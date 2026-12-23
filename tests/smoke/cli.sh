@@ -13,7 +13,7 @@ grep -Fq 'sbctl inbound add' <<<"$help"
 ! grep -Fq 'sbctl inbound enable' <<<"$help"
 grep -Fq 'sbctl config check|show|edit' <<<"$help"
 if grep -Eq 'sbctl traffic (period|enable|disable|reset)' <<<"$help"; then exit 1; fi
-grep -Fq 'sbctl traffic limit set <标签> <GB> <重置日>' <<<"$help"
+grep -Fq 'sbctl traffic user set TAG USER GB DAY' <<<"$help"
 grep -Fq 'sbctl outbound rule list [入站]' <<<"$help"
 grep -Fq 'sbctl outbound rule add <入站> <suffix|exact> <域名[,域名...]> <出站>' <<<"$help"
 grep -Fq 'sbctl outbound rule delete [入站] [suffix|exact] [域名]' <<<"$help"

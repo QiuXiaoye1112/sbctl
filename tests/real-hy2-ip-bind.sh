@@ -93,9 +93,6 @@ PY
 "$REAL_BIN" check -c "$CONFIG_FILE"
 "$REAL_BIN" check -c "$T/client.json"
 hy2_hop_restore_all
-traffic_init_file
-traffic_set_backend "$backend"
-traffic_rules_restore
 printf '%s\n' 'hop-ok' >"$T/index.html"
 python3 -m http.server 24000 --bind 192.0.2.10 --directory "$T" >"$T/http.log" 2>&1 & http_pid=$!
 "$REAL_BIN" run -c "$CONFIG_FILE" >"$T/server.log" 2>&1 & server_pid=$!
@@ -111,21 +108,9 @@ for _ in {1..30}; do
   sleep .1
 done
 [[ ${output:-} == hop-ok ]] || { cat "$T/server.log" "$T/client.log" >&2; exit 1; }
-traffic_read_counters | traffic_samples_json | jq -e '.["hy2-v4"] > 0 and .["hy2-v6"] == 0' >/dev/null
 [[ $(fetch 24006) == hop-ok ]]
 sleep 2
 [[ $(fetch 24004) == hop-ok && $(fetch 24006) == hop-ok ]]
-traffic_read_counters | traffic_samples_json | jq -e '.["hy2-v4"] > 0 and .["hy2-v6"] > 0' >/dev/null
-
-# The input hook sees the translated port.
-jq '.enabled=true | .limitsEnabled=true | .inbounds["hy2-v4"].limit={enabled:true,quotaBytes:1,usedBytes:1,
-  anchorDay:1,anchorTime:"00:00",cycleStart:"2026-11-01 00:00:00",cycleEnd:"2026-12-01 00:00:00"}' \
-  "$TRAFFIC_FILE" >"$T/limits.json"
-mv "$T/limits.json" "$TRAFFIC_FILE"
-traffic_rules_restore
-if fetch 24004 >/dev/null 2>&1; then echo 'IPv4 quota did not block the hopped connection' >&2; exit 1; fi
-[[ $(fetch 24006) == hop-ok ]]
-traffic_read_counters | traffic_samples_json | jq -e '.["hy2-v4"] == 0 and .["hy2-v6"] > 0' >/dev/null
 
 # Use the real listener edit transaction with a process local to this lab.
 hy2_hop_boot_service_ensure() { :; }
@@ -137,8 +122,7 @@ restart_service_checked() {
 }
 old_link=$(print_share hy2-v6 | sed -n 's/^链接: //p')
 modify_inbound_basic hy2-v6 port <<<'8443'
-jq -e '.inbounds["hy2-v4"].port==443 and .inbounds["hy2-v4"].limit.usedBytes==1 and
-  .inbounds["hy2-v6"].port==8443 and .inbounds["hy2-v6"].cycles["2026-11-01 00:00:00"]>0' "$TRAFFIC_FILE" >/dev/null
+jq -e 'any(.inbounds[]; .tag=="hy2-v4" and .listen_port==443) and any(.inbounds[]; .tag=="hy2-v6" and .listen_port==8443)' "$CONFIG_FILE" >/dev/null
 [[ $(print_share hy2-v6 | sed -n 's/^链接: //p') == "$old_link" ]]
 kill "$client_pid"
 wait "$client_pid" || true
@@ -148,5 +132,5 @@ for _ in {1..10}; do
   sleep .1
 done
 [[ ${output:-} == hop-ok ]] || { cat "$T/server.log" "$T/client.log" >&2; exit 1; }
-if fetch 24004 >/dev/null 2>&1; then echo 'IPv4 quota was lost after listener edit' >&2; exit 1; fi
-printf 'real Hysteria2 %s: shared UDP 443 and hop range, separate counters and quota block passed.\n' "$backend"
+[[ $(fetch 24004) == hop-ok ]]
+printf 'real Hysteria2 %s: shared UDP 443, hopping and listener edits passed.\n' "$backend"

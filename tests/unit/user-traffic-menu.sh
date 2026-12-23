@@ -7,6 +7,7 @@ source ./sbctl.sh
 trap 'rm -rf "$work"' EXIT
 cat >"$SING_BOX_BIN" <<'CORE'
 #!/bin/sh
+if [ "$1" = sbctl-stats-version ]; then echo 2; exit; fi
 echo '{}'
 CORE
 chmod +x "$SING_BOX_BIN"
