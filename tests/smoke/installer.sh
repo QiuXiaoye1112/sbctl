@@ -66,6 +66,8 @@ bash ./install.sh >"$CASE_DIR/update.out"
 [[ $(<"$SBCTL_INSTALL_TEST_LOG") == untouched ]]
 [[ $(<"$CASE_DIR/core") == 'existing core' && $(<"$CASE_DIR/config") == 'existing config' ]]
 grep -Fq '管理脚本已更新' "$CASE_DIR/update.out"
+bash -s -- stats < ./install.sh >/dev/null
+[[ $(<"$SBCTL_INSTALL_TEST_LOG") == 'install stats' ]]
 bash ./install.sh 1.2.3 >/dev/null
 [[ $(<"$SBCTL_INSTALL_TEST_LOG") == 'install 1.2.3' ]]
 

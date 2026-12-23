@@ -66,6 +66,8 @@ _service_summary_all() { printf '运行中\t已开启\t1.13.18'; }
 out=$(COLUMNS=80 service_menu <<<"0")
 [[ $out == *'1) 停止服务'* ]]
 
+TRAFFIC_FILE="$fixture/traffic.json"
+SING_BOX_BIN="$fixture/no-core"
 traffic_limits_show() { :; }
 traffic_limits_are_enabled() { return 1; }
 traffic_is_enabled() { return 1; }
@@ -75,7 +77,6 @@ toggle_bbr() { printf 'changed BBR\n'; }
 out=$(main_menu 2>&1 <<'INPUT'
 4
 1
-4
 0
 5
 6
@@ -83,8 +84,10 @@ out=$(main_menu 2>&1 <<'INPUT'
 0
 INPUT
 )
-[[ $out == *'月度流量限制'*'0) 返回主菜单'*'sbctl · sing-box 管理控制台'* ]]
-[[ $out == *'1) 刷新流量'*'4) 启用流量限制'*'流量刷新未完成'*'4) 启用流量限制'*'enabled quota'* ]]
+[[ $out == *'首页 › 流量限制'*'0) 返回'*'sbctl · sing-box 管理控制台'* ]]
+[[ $out == *'1) 刷新流量'*'2) 管理用户额度'*'流量刷新未完成'*'2) 管理用户额度'* ]]
+legacy=$(dispatch traffic limit menu <<<$'4\n0')
+[[ $legacy == *'月度流量限制'*'4) 启用入站流量限制'*'enabled quota'* ]]
 [[ $out != *'流量信息'* && $out != *'统计操作'* ]]
 [[ $out == *'6) BBR 启用 / 关闭'*'changed BBR'*'6) BBR 启用 / 关闭'* ]]
 

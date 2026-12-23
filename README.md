@@ -62,6 +62,12 @@ wget -qO- https://raw.githubusercontent.com/QiuXiaoye1112/sbctl/main/alpine/inst
 
 首次运行安装器会安装管理命令和 sing-box 核心。管理命令、核心和配置都存在时，无参数运行安装器会更新管理脚本。核心或配置缺失时，再次运行安装器会尝试安装或修复。要手动安装、更新或修复核心，可以运行 `sbctl install [版本]`，也可以向安装器传入核心版本。运行 `sbctl` 进入菜单。bootstrap 下载仓库 main 分支的发行文件。
 
+使用用户流量统计时，以 root 运行以下命令即可安装或更新管理脚本和固定版核心，并启用统计。此操作会重启 sing-box，保留原有入站额度。无参数更新只替换管理脚本。
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/QiuXiaoye1112/sbctl/main/install.sh | bash -s -- stats && sbctl traffic user enable
+```
+
 ## 常用命令
 
 ```bash
