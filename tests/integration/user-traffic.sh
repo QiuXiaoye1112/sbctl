@@ -89,6 +89,18 @@ else
   jq -e '.userTraffic.accounts[0].blocked' "$TRAFFIC_FILE"
   jq -e '.route.rules[0].auth_user==["alice"]' "$CONFIG_FILE"
   restart_service_checked() { service_restart; }
+  # Deliberately stopped service must not fail collection or quota edits.
+  service_is_active() { return 1; }
+  service_restart() { exit 1; }
+  FAIL_API=1 traffic_collect
+  FAIL_API=1 user_traffic_command set s alice 0.00000001 31 13:00
+  FAIL_API=1 user_traffic_command enable
+  SBCTL_TRAFFIC_NOW='2026-01-31 13:00:00' FAIL_API=1 traffic_collect
+  jq -e '.userTraffic.accounts[0]|(.blocked|not) and .up==0 and .next=="2026-02-28 13:00:00"' "$TRAFFIC_FILE"
+  jq -e '.route.rules==[]' "$CONFIG_FILE"
+  SBCTL_TRAFFIC_NOW='2026-01-30 12:00:00'
+  service_is_active() { return 0; }
+  service_restart() { :; }
 fi
 SBCTL_TRAFFIC_NOW='2026-01-31 13:00:00'
 traffic_collect

@@ -342,6 +342,25 @@ done
   grep -Fq "command=\"${SING_BOX_RELEASE_INSTALL_PATH}\"" "$OPENRC_INIT_DIR/$SERVICE_NAME"
 )
 
+(
+  prepare_case stopped-service-upgrade
+  make_managed_core 1.13.18
+  make_release_archive "$RELEASE_ARCHIVE" 1.13.19 linux-amd64-musl 1.13.19
+  SERVICE_PRESENT=1 SERVICE_ACTIVE=0
+  mock_successful_service
+  SBCTL_PRESERVE_STOPPED=1 install_sing_box_release 1.13.19
+  [[ $($SING_BOX_RELEASE_INSTALL_PATH version) == 'sing-box version 1.13.19' ]]
+  [[ $SERVICE_ACTIVE == 0 ]]
+)
+
+(
+  prepare_case stats-pinned-digest-mismatch
+  make_release_archive "$RELEASE_ARCHIVE" 1.14.10 linux-amd64-musl 1.14.10
+  mock_successful_service
+  if install_sing_box_release stats >/dev/null 2>&1; then fail 'mismatched online stats digest was accepted'; fi
+  [[ ! -e $SING_BOX_RELEASE_INSTALL_PATH ]]
+)
+
 ! rg -n 'apk (add|del).*sing-box|apt(-get)? .*sing-box|dnf .*sing-box|yum .*sing-box|pacman .*sing-box|zypper .*sing-box' \
   src/service.sh src/uninstall.sh
 

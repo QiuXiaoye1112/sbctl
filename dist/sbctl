@@ -6,7 +6,7 @@ set -Eeuo pipefail
 IFS=$'\n\t'
 
 readonly SBCTL_VERSION="1.0"
-readonly SBCTL_BUILD_COMMIT="6f2a381d04b8"
+readonly SBCTL_BUILD_COMMIT="release"
 readonly PROJECT_REPO="QiuXiaoye1112/sbctl"
 readonly SCRIPT_DOWNLOAD_URL="${SBCTL_SCRIPT_URL:-https://github.com/${PROJECT_REPO}/raw/refs/heads/main/dist/sbctl}"
 readonly SING_BOX_MIN_VERSION="1.12.0"
@@ -4663,16 +4663,19 @@ user_traffic_commit() {
 user_traffic_locked() {
   local input=$1 meta=$2 listeners=$3 op=$4 plan=$5 rendered=$6
   shift 6
-  if user_traffic_enabled; then
+  if user_traffic_enabled && service_is_active; then
     if [[ $op == disable ]]; then
       user_traffic_sample || warn "关闭统计前未能保存最后一次采样。"
-    elif [[ $op != config ]] || service_is_active; then
+    else
       user_traffic_sample || return 1
     fi
   fi
   user_traffic_plan "$input" "$op" "$@" >"$plan" || return 1
   user_traffic_render "$input" "$plan" >"$rendered" || return 1
   if [[ $op != config ]] && jq -e --slurpfile new "$rendered" '.==$new[0]' "$CONFIG_FILE" >/dev/null; then
+    if [[ $op == collect ]] && jq -e --slurpfile new "$plan" '.userTraffic==$new[0]' "$TRAFFIC_FILE" >/dev/null; then
+      return 0
+    fi
     user_traffic_commit "$plan"
   else
     apply_config_transaction "$rendered" "$meta" "$listeners" "$plan"
@@ -6336,16 +6339,20 @@ download_sing_box_release() {
   archive="${work_dir}/${archive_name}"
   member="sing-box-${version}-${platform}/sing-box"
   if [[ ${stats_build:-0} == 1 ]]; then
-    local expected digest
+    local expected="" digest
     archive_url="https://github.com/$PROJECT_REPO/releases/download/stats-v$version-r2/$archive_name"
     if [[ -n ${SBCTL_STATS_DIR:-} ]]; then
       cp -- "$SBCTL_STATS_DIR/$archive_name" "$archive" && cp -- "$SBCTL_STATS_DIR/$archive_name.sha256" "$archive.sha256" || return 1
+      IFS=' ' read -r expected _ <"$archive.sha256" || return 1
     else
-      curl -fsSL --proto '=https' --retry 2 --max-time 180 "$archive_url" -o "$archive" &&
-        curl -fsSL --proto '=https' --retry 2 --max-time 30 "$archive_url.sha256" -o "$archive.sha256" ||
+      case "${version}:${arch}" in
+        1.14.10:amd64) expected="b3bf71063fec93f84926856538fc4d9a3238ac1b9ac5a60d7edade509b6ef8db" ;;
+        1.14.10:arm64) expected="a186e0fb8cc10d1756f0b8ee9e1a2eefaa46469a62830751eb3bf7d7550b26bf" ;;
+        *) error "缺少统计版内置 SHA256 校验值：${version} (${arch})"; return 1 ;;
+      esac
+      curl -fsSL --proto '=https' --tlsv1.2 --retry 2 --max-time 180 "$archive_url" -o "$archive" ||
         { error "统计版未发布或下载失败：$archive_url"; return 1; }
     fi
-    IFS=' ' read -r expected _ <"$archive.sha256" || return 1
     digest=$(_sing_box_binary_sha256 "$archive") || return 1
     [[ $expected =~ ^[0-9a-f]{64}$ && $expected == "$digest" ]] || { error "统计版 SHA256 校验失败。"; return 1; }
     platform="stats-$platform"
@@ -6497,12 +6504,14 @@ install_sing_box_release() {
     if ((old_active)); then
       info "正在重启 sing-box 服务…"
       service_restart || failed=1
+    elif [[ ${SBCTL_PRESERVE_STOPPED:-0} == 1 ]] && ((old_service_exists)); then
+      info "sing-box 核心已更新；原服务处于停止状态，保持停止。"
     else
       info "正在启动 sing-box 服务…"
       service_start || failed=1
     fi
   fi
-  if ((failed == 0)) && ! wait_for_sing_box_service; then failed=1; fi
+  if ((failed == 0)) && { ((old_active)) || [[ ${SBCTL_PRESERVE_STOPPED:-0} != 1 ]] || ((old_service_exists == 0)); } && ! wait_for_sing_box_service; then failed=1; fi
 
   if ((failed)); then
     error "新 sing-box 核心未能正常接管服务，正在回滚。"
@@ -6646,7 +6655,7 @@ upgrade_installed_core() {
   case $(detect_sing_box_arch) in
     amd64|arm64)
       if ! stats_core_supported "$SING_BOX_BIN"; then
-        install_or_update_sing_box stats
+        SBCTL_PRESERVE_STOPPED=1 install_or_update_sing_box stats
         return
       fi
       if ! jq -e '.userTraffic!=null' "$TRAFFIC_FILE" >/dev/null 2>&1 ||
@@ -6678,7 +6687,11 @@ install_or_update_sing_box() {
     traffic_migrate_legacy || return 1
     traffic_timer_remove || return 1
   fi
-  info "安装完成，sing-box 服务正在运行：$("$SING_BOX_BIN" version | sed -n '1p')"
+  if service_is_active; then
+    info "安装完成，sing-box 服务正在运行：$("$SING_BOX_BIN" version | sed -n '1p')"
+  else
+    info "核心已更新，服务保持停止：$("$SING_BOX_BIN" version | sed -n '1p')"
+  fi
 }
 
 show_status() {

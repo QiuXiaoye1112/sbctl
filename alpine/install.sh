@@ -27,7 +27,11 @@ staged=""
 cleanup() { rm -f "$candidate"; [ -z "$staged" ] || rm -f "$staged"; }
 trap cleanup EXIT INT TERM
 info "正在下载 sbctl 管理脚本…"
-curl -fsSL --retry 3 --retry-delay 1 --connect-timeout 10 --max-time 60 "$DIST_URL" -o "$candidate" \
+case $DIST_URL in
+  *\?*) fetch_url="${DIST_URL}&sbctl_cache=$(date +%s)" ;;
+  *) fetch_url="${DIST_URL}?sbctl_cache=$(date +%s)" ;;
+esac
+curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 1 --connect-timeout 10 --max-time 60 "$fetch_url" -o "$candidate" \
   || { echo '[sbctl] sbctl 发行版下载失败。' >&2; exit 1; }
 grep -Fq '# Built from modular sources by scripts/build.sh.' "$candidate" \
   || { echo '[sbctl] 下载内容不是有效的 sbctl 发行版。' >&2; exit 1; }

@@ -23,6 +23,7 @@ printf '0\n'
 SH
 cat >"$CASE_DIR/bin/curl" <<'SH'
 #!/usr/bin/env bash
+printf '%s\n' "$*" >"${SBCTL_INSTALL_TEST_CURL_LOG:-/dev/null}"
 while (($#)); do
   if [[ $1 == -o ]]; then cp "$SBCTL_INSTALL_TEST_SOURCE" "$2"; exit 0; fi
   shift
@@ -82,7 +83,11 @@ printf 'apk called\n' >>"$SBCTL_INSTALL_TEST_APK_LOG"
 SH
 chmod +x "$CASE_DIR/bin/apk"
 export SBCTL_INSTALL_TEST_APK_LOG="$CASE_DIR/apk.log"
+export SBCTL_INSTALL_TEST_CURL_LOG="$CASE_DIR/curl.log"
 sh "$CASE_DIR/alpine-install.sh" >/dev/null
+grep -Fq -- '--proto =https' "$SBCTL_INSTALL_TEST_CURL_LOG"
+grep -Fq -- '--tlsv1.2' "$SBCTL_INSTALL_TEST_CURL_LOG"
+grep -Fq '?sbctl_cache=' "$SBCTL_INSTALL_TEST_CURL_LOG"
 [[ $(<"$SBCTL_INSTALL_TEST_LOG") == 'install ' || $(<"$SBCTL_INSTALL_TEST_LOG") == 'install' ]]
 printf 'untouched\n' >"$SBCTL_INSTALL_TEST_LOG"
 sh "$CASE_DIR/alpine-install.sh" >"$CASE_DIR/alpine-update.out"

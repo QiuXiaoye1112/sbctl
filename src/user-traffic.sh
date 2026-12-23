@@ -92,16 +92,19 @@ user_traffic_commit() {
 user_traffic_locked() {
   local input=$1 meta=$2 listeners=$3 op=$4 plan=$5 rendered=$6
   shift 6
-  if user_traffic_enabled; then
+  if user_traffic_enabled && service_is_active; then
     if [[ $op == disable ]]; then
       user_traffic_sample || warn "关闭统计前未能保存最后一次采样。"
-    elif [[ $op != config ]] || service_is_active; then
+    else
       user_traffic_sample || return 1
     fi
   fi
   user_traffic_plan "$input" "$op" "$@" >"$plan" || return 1
   user_traffic_render "$input" "$plan" >"$rendered" || return 1
   if [[ $op != config ]] && jq -e --slurpfile new "$rendered" '.==$new[0]' "$CONFIG_FILE" >/dev/null; then
+    if [[ $op == collect ]] && jq -e --slurpfile new "$plan" '.userTraffic==$new[0]' "$TRAFFIC_FILE" >/dev/null; then
+      return 0
+    fi
     user_traffic_commit "$plan"
   else
     apply_config_transaction "$rendered" "$meta" "$listeners" "$plan"
