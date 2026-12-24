@@ -225,7 +225,7 @@ _remove_backups() {
 _scan_sbctl_residuals() {
   local __count_var=$1 count=0 path
   local paths=("$QUICK_COMMAND" "$QUICK_SYMLINK" "$CONFIG_FILE" "$META_FILE" "$CERT_DIR" "$CERTBOT_VENV" "$CERTBOT_CONFIG_DIR" "$CERTBOT_WORK_DIR" "$CERTBOT_LOGS_DIR" \
-    "$TRAFFIC_FILE" "$TRAFFIC_SYSTEMD_SERVICE" "$TRAFFIC_SYSTEMD_TIMER" "$TRAFFIC_OPENRC_SERVICE" \
+    "$TRAFFIC_FILE" "${TRAFFIC_FILE}.pending" "$TRAFFIC_SYSTEMD_SERVICE" "$TRAFFIC_SYSTEMD_TIMER" "$TRAFFIC_OPENRC_SERVICE" \
     "${SYSTEMD_UNIT_DIR}/sbctl-certbot-renew.service" "${SYSTEMD_UNIT_DIR}/sbctl-certbot-renew.timer" /etc/periodic/daily/sbctl-certbot-renew)
   [[ $LIB_DIR != /usr/local/lib/sbctl ]] || paths+=("$LIB_DIR")
   paths+=("$BACKUP_DIR" /etc/sysctl.d/99-sbctl-bbr.conf)

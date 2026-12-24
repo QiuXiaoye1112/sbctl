@@ -317,7 +317,7 @@ traffic_runtime_stop() {
 
 traffic_remove_all() {
   traffic_runtime_stop || return 1
-  rm -f "$TRAFFIC_FILE"
+  rm -f "$TRAFFIC_FILE" "${TRAFFIC_FILE}.pending"
   rmdir "$(dirname "$TRAFFIC_FILE")" 2>/dev/null || true
 }
 

@@ -242,7 +242,11 @@ restore_backup() {
     rm -rf "$temp"; die "备份流量记录无效。"
   fi
   confirm "恢复会覆盖当前配置、元数据和托管证书，继续？" N || { rm -rf "$temp"; return; }
-  if user_traffic_enabled; then traffic_collect || true; traffic_runtime_stop || { rm -rf "$temp"; return 1; }; fi
+  if user_traffic_enabled; then
+    traffic_collect || true
+    if [[ -e ${TRAFFIC_FILE}.pending ]]; then rm -rf "$temp"; warn "用户流量尚未入账，请修复写入问题后再恢复。"; return 1; fi
+    traffic_runtime_stop || { rm -rf "$temp"; return 1; }
+  fi
   snapshot="$temp/.current"; mkdir -p "$snapshot"; cp -a "$CONFIG_FILE" "$snapshot/config.json"
   [[ ! -f $META_FILE ]] || { cp -a "$META_FILE" "$snapshot/meta.json"; had_meta=1; }
   [[ ! -d $CERT_DIR ]] || { cp -a "$CERT_DIR" "$snapshot/certs"; had_certs=1; }

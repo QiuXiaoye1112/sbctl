@@ -50,8 +50,37 @@ if [[ -n ${STATS_CORE:-} ]]; then
 else
   export SAMPLE='{"user>>>cw==:YWxpY2U=>>>traffic>>>uplink":11,"user>>>cw==:YWxpY2U=>>>traffic>>>downlink":23}'
 fi
-traffic_collect
+# A failed database write must leave a replayable sample even with r2's
+# read-and-reset API. Never query the core over an uncommitted sample.
+pending="${TRAFFIC_FILE}.pending"
+cp "$TRAFFIC_FILE" "$tmpdir/before"
+(
+  traffic_write_file() { return 1; }
+  if traffic_collect; then exit 1; fi
+  cmp "$TRAFFIC_FILE" "$tmpdir/before"
+  cp "$pending" "$tmpdir/saved"
+  if traffic_collect; then exit 1; fi
+  cmp "$pending" "$tmpdir/saved"
+)
 export SAMPLE='{}'
+traffic_collect
+[[ ! -e $pending ]]
+jq -e --slurpfile saved "$tmpdir/saved" '
+  .userTraffic.accounts[0] |
+  .up==$saved[0].stats["user>>>cw==:YWxpY2U=>>>traffic>>>uplink"] and
+  .down==$saved[0].stats["user>>>cw==:YWxpY2U=>>>traffic>>>downlink"]
+' "$TRAFFIC_FILE"
+# Simulate termination immediately after the database rename, before unlink.
+(
+  export SAMPLE='{"user>>>cw==:Ym9i>>>traffic>>>uplink":7}'
+  if [[ -n ${STATS_CORE:-} ]]; then request bob:xyz; fi
+  traffic_write_file() { install -m 600 "$1" "$TRAFFIC_FILE" || exit 1; return 1; }
+  if traffic_collect; then exit 1; fi
+  [[ -s $pending ]]
+)
+before_retry=$(jq -c '.userTraffic.accounts[1]' "$TRAFFIC_FILE")
+traffic_collect
+[[ ! -e $pending && $(jq -c '.userTraffic.accounts[1]' "$TRAFFIC_FILE") == "$before_retry" ]]
 jq -e '.userTraffic.accounts[0]|.blocked and .up>0 and .down>0 and .next=="2026-01-31 13:00:00"' "$TRAFFIC_FILE"
 jq -e '.route.rules[0].auth_user==["alice"]' "$CONFIG_FILE"
 if [[ -n ${STATS_CORE:-} ]]; then

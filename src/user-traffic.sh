@@ -3,25 +3,49 @@ user_traffic_enabled() {
   [[ -s $TRAFFIC_FILE ]] && jq -e '.userTraffic.enabled==true' "$TRAFFIC_FILE" >/dev/null
 }
 
-# Read once before any restart. Persist samples even if a later rule change fails.
+# The r2 core resets counters on read. Under the traffic lock, drain the
+# previous sample before reading again or changing any account identities.
+user_traffic_flush_pending() {
+  local pending="${TRAFFIC_FILE}.pending" tmp
+  [[ -e $pending ]] || return 0
+  tmp=$(traffic_state_candidate) || return 1
+  # Commit the receipt with the totals. Retrying after a crash between the
+  # database rename and journal removal must not add the sample twice.
+  if ! jq -es --slurpfile db "$TRAFFIC_FILE" '
+    (if length!=1 or (.[0].id|type)!="string" or (.[0].stats|type)!="object"
+    or any(.[0].stats[]; type!="number" or .<0) then error("invalid pending sample") else .[0] end) as $sample |
+    $db[0] |
+    if .userTraffic.lastSampleId==$sample.id then . else
+      .userTraffic.lastSampleId=$sample.id |
+      .userTraffic.lastSample=$sample.time |
+      .userTraffic.accounts |= map(
+        if .duplicate then . else
+          ("user>>>"+(.counter // .name)+">>>traffic>>>") as $key |
+          .up+=($sample.stats[$key+"uplink"] // 0) |
+          .down+=($sample.stats[$key+"downlink"] // 0)
+        end)
+    end
+  ' "$pending" >"$tmp" || ! traffic_write_file "$tmp"; then
+    rm -f "$tmp"
+    warn "用户流量写入失败，已保留待入账记录，下次采集前重试。"
+    return 1
+  fi
+  rm -f "$tmp" "$pending"
+}
+
 user_traffic_sample() {
-  local tmp now
+  local tmp now id
+  user_traffic_flush_pending || return 1
   tmp=$(traffic_state_candidate) || return 1
   now=$(traffic_now)
-  if ! "$SING_BOX_BIN" sbctl-stats | jq -es --arg now "$now" --slurpfile db "$TRAFFIC_FILE" '
-    (if length!=1 or (.[0]|type)!="object" or any(.[0][]; type!="number" or .<0)
-    then error("invalid stats") else .[0] end) as $stats |
-    $db[0] | .userTraffic.lastSample=$now |
-    .userTraffic.accounts |= map(
-      if .duplicate then . else
-        ("user>>>"+(.counter // .name)+">>>traffic>>>") as $key |
-        .up+=($stats[$key+"uplink"] // 0) |
-        .down+=($stats[$key+"downlink"] // 0)
-      end)
-  ' >"$tmp" || ! traffic_write_file "$tmp"; then
-    rm -f "$tmp"; warn "用户采集失败，保留上次记录及限制。"; return 1
+  id=$(cat /proc/sys/kernel/random/uuid) || { rm -f "$tmp"; return 1; }
+  if ! "$SING_BOX_BIN" sbctl-stats | jq -es --arg time "$now" --arg id "$id" '
+    if length!=1 or (.[0]|type)!="object" or any(.[0][]; type!="number" or .<0)
+    then error("invalid stats") else {id:$id,time:$time,stats:.[0]} end
+  ' >"$tmp" || ! mv -f "$tmp" "${TRAFFIC_FILE}.pending"; then
+    rm -f "$tmp"; warn "用户采集或暂存失败，保留上次记录及限制。"; return 1
   fi
-  rm -f "$tmp"
+  user_traffic_flush_pending
 }
 
 # Candidate accounts follow config identity changes. A deleted identity cannot
@@ -92,9 +116,13 @@ user_traffic_commit() {
 user_traffic_locked() {
   local input=$1 meta=$2 listeners=$3 op=$4 plan=$5 rendered=$6
   shift 6
+  user_traffic_flush_pending || return 1
   if user_traffic_enabled && service_is_active; then
     if [[ $op == disable ]]; then
-      user_traffic_sample || warn "关闭统计前未能保存最后一次采样。"
+      if ! user_traffic_sample; then
+        [[ ! -e ${TRAFFIC_FILE}.pending ]] || return 1
+        warn "关闭统计前未能保存最后一次采样。"
+      fi
     else
       user_traffic_sample || return 1
     fi
