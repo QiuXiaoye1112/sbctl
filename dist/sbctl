@@ -4638,6 +4638,7 @@ user_traffic_plan() {
       (if $y%400==0 or ($y%4==0 and $y%100!=0) then 29 else 28 end) as $feb |
       ($y|tostring)+"-"+($m+1|pad)+"-"+([.day, [31,$feb,31,30,31,30,31,31,30,31,30,31][$m]]|min|pad)+" "+.clock;
     def upcoming: boundary(0) as $b | if $b>$now then $b else boundary(1) end;
+    def calendar_month: .day=1 | .clock="00:00:00" | .next=upcoming;
     def target: .tag==$tag and .name==$name;
     (.userTraffic // {enabled:false,accounts:[]}) |
     if $op=="enable" then .enabled=true elif $op=="disable" then .enabled=false else . end |
@@ -4652,11 +4653,15 @@ user_traffic_plan() {
       ($index[[.tag,.name]|tojson] // (. + {up:0,down:0,quota:0,day:1,clock:"00:00:00"})) |
       .duplicate=($counts[[.tag,.name]|tojson]>1) |
       .counter=((.tag|@base64)+":"+(.name|@base64)) |
+      # Older releases kept the custom schedule after removing a quota.
+      if .quota==0 and (.day!=1 or .clock!="00:00:00") then
+        calendar_month
+      else . end |
       if .next==null or .next<=$now then .up=0 | .down=0 | .start=(.next // $now) | .next=upcoming else . end |
       if target then
         if $op=="set" then (if .quota==0 then .start=$now else . end) | .quota=$quota | .day=$day | .clock=$clock | .next=upcoming
         elif $op=="reset" then .up=0 | .down=0 | .start=$now
-        elif $op=="remove" then .quota=0 else . end
+        elif $op=="remove" then .quota=0 | calendar_month else . end
       else . end] |
     if (["set","remove","reset"]|index($op)) and ([.accounts[]|select(target and (.duplicate|not))]|length)!=1
       then error("账号不存在或同一入站内重名") else . end |
@@ -4984,7 +4989,7 @@ traffic_user_menu() {
         fi
         printf '状态：%s\n' "$status"
       else
-        printf '流量：%s / ∞\n重置周期：无\n状态：正常\n' "$amount"
+        printf '流量：%s / ∞\n重置：每月 1 日 00:00\n状态：正常\n' "$amount"
       fi
       printf '%s%s%s\n' "$C_DIM" "${rule// /─}" "$C_RESET"
     done <<<"$rows"

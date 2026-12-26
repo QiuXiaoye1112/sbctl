@@ -39,8 +39,22 @@ traffic_limit_menu <<<$'2\n1\n1\n2\n100\n\n\n2\n2\n3\n2\n0\n0' >"$work/menu"
 grep -Fq '█████░░░░░ 50%' "$work/menu"
 grep -Fq '清零 shared / 长用户名-test-123 的用户流量和当前额度周期？' "$work/menu"
 grep -Fq '取消 shared / 长用户名-test-123 的用户额度？' "$work/menu"
-jq -e '.userTraffic.accounts[1] | .quota==0 and .up==0 and .day==20 and .clock=="09:30:00"' "$TRAFFIC_FILE"
+jq -e '.userTraffic.accounts[1] | .quota==0 and .up==0 and .day==1 and .clock=="00:00:00" and .next=="2026-03-01 00:00:00"' "$TRAFFIC_FILE"
 traffic_limit_menu <<<$'2\n2\n1\n3\n\n\n0\n0' >"$work/menu"
 ! grep -Fq '选择用户' "$work/menu"
 jq -e '.userTraffic.accounts[2]|.quota==3221225472 and .day==15 and .clock=="11:30:00"' "$TRAFFIC_FILE"
+grep -Fq '重置：每月 1 日 00:00' "$work/menu"
+# A legacy unlimited account and a newly cancelled one share the same boundary.
+jq '.userTraffic.accounts[0].up=12 |
+    .userTraffic.accounts[2].down=34' "$TRAFFIC_FILE" >"$work/db2"
+mv "$work/db2" "$TRAFFIC_FILE"
+user_traffic_command set shared alice 5 15 08:00 >/dev/null
+user_traffic_command remove solo one >/dev/null
+jq -e '.userTraffic.accounts[2] | .down==34 and .quota==0 and .next=="2026-03-01 00:00:00"' "$TRAFFIC_FILE"
+jq '.userTraffic.accounts[1] |= (.up=12 | .start="2026-01-25 08:00:00" | .day=25 | .clock="08:00:00" | .next="2026-02-25 08:00:00")' "$TRAFFIC_FILE" >"$work/db2"
+mv "$work/db2" "$TRAFFIC_FILE"
+SBCTL_TRAFFIC_NOW='2026-02-28 23:59:59' traffic_collect
+jq -e '.userTraffic.accounts | .[1].up==12 and .[1].next=="2026-03-01 00:00:00" and .[2].down==34' "$TRAFFIC_FILE"
+SBCTL_TRAFFIC_NOW='2026-03-01 00:00:00' traffic_collect
+jq -e '.userTraffic.accounts | .[0].up==12 and .[0].next=="2026-03-15 08:00:00" and .[1].up==0 and .[2].down==0' "$TRAFFIC_FILE"
 echo 'user traffic menu checks passed'
