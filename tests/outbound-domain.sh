@@ -292,8 +292,12 @@ add_domain_rule in-test suffix OPENAI.COM socks-A
     local __var=$1 prompt=$2; shift 2
     local -a options=("$@")
     choose_prompts+=("$prompt")
-    if [[ $prompt == '是否选择 IPv4 回退' ]]; then
-      [[ $# == 3 && $1 == 192.0.2.123 && $2 == 198.51.100.9 && $3 == 不回退 ]] || return 1
+    if [[ $prompt == 是否选择* ]]; then
+      if [[ $# == 4 ]]; then
+        [[ $1 == 出站：socks-A && $2 == 出站：socks-B && $3 == 出站：http-A && $4 == 不回退 ]] || return 1
+      else
+        [[ $# == 6 && $1 == 192.0.2.123 && $2 == 198.51.100.9 && $3 == 出站：socks-A && $6 == 不回退 ]] || return 1
+      fi
       [[ $fallback_answer != cancel ]] || return 1
       printf -v "$__var" '%s' "$fallback_answer"
       return 0
@@ -351,7 +355,7 @@ add_domain_rule in-test suffix OPENAI.COM socks-A
   fallback_answer=cancel
   if select_outbound choice_outbound 1 "" "" domain; then exit 1; fi
   cmp "$CONFIG_FILE" "$CASE/before-choice.json"
-  fallback_answer=3
+  fallback_answer=6
   select_outbound choice_outbound 1 "" "" domain
   [[ $choice_outbound == "$ipv6_tag" ]]
   fallback_answer=1
@@ -420,10 +424,27 @@ add_domain_rule in-test suffix OPENAI.COM socks-A
   }
   desired_top='2001:db8::1234'
   choose_prompts=()
+  fallback_answer=1
   select_outbound choice_outbound 1 "" "" domain
-  [[ $choice_outbound == local-2001-db8--1234 && ${#choose_prompts[@]} == 1 ]]
-  ! printf '%s\n' "${choose_prompts[@]}" | grep -Fxq 'IPv4 回退'
-
+  [[ ${#choose_prompts[@]} == 2 ]]
+  fallback_answer=3
+  select_outbound choice_outbound 1 "" "" domain
+  [[ $(_outbound_display_name "$choice_outbound") == '2001:db8::1234 → http-A' ]]
+  add_domain_rule plain-test exact proxy.example.org "$choice_outbound"
+  # Isolate the generated rules from the unrelated global custom rules above.
+  jq '.route.rules |= map(select(.inbound==["plain-test"] or .rules[0].inbound==["plain-test"]))' "$CONFIG_FILE" >"$CASE/isolated.json"
+  _outbound_user_rules_safe "$CASE/isolated.json" plain-test alice
+  jq -e --arg tag "$choice_outbound" '
+    .route.default_domain_resolver=="sbctl-local-dns" and
+    any(.outbounds[]; .tag==$tag and .outbounds==["http-A"]) and
+    ([.route.rules[] | select(.server=="sbctl-pair-dns") | .strategy]==["prefer_ipv6","ipv6_only"]) and
+    any(.route.rules[]; .type=="logical" and .rules[1].ip_cidr==["::/0"] and .rules[0].domain==["proxy.example.org"])' "$CONFIG_FILE" >/dev/null
+  if delete_outbound http-A; then exit 1; fi
+  confirm() { return 0; }
+  delete_domain_rule plain-test exact proxy.example.org
+  jq -e 'all(.route.rules[]; .server!="sbctl-pair-dns" and .outbound!="sbctl-v6-2001-db8--1234")' "$CONFIG_FILE" >/dev/null
+  delete_outbound http-A
+  jq -e --arg tag "$choice_outbound" 'all(.outbounds[]; .tag!=$tag and .tag!="http-A")' "$CONFIG_FILE" >/dev/null
   eval "$original_choose"
 
   add_domain_rule in-test suffix managed-delete.test socks-A

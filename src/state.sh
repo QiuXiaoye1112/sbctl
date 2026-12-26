@@ -63,6 +63,7 @@ apply_config_transaction() {
     error "配置含未命名入站或出站；请先运行 sbctl config migrate-tags。"
     return 1
   fi
+  _sync_proxy_fallback "$candidate" || return 1
   validate_candidate "$candidate" || return 1
   if [[ -n $meta_candidate ]]; then
     validate_metadata_candidate "$meta_candidate" \

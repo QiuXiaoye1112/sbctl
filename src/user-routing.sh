@@ -43,7 +43,7 @@ _outbound_user_rules_safe() {
     def applicable:
       .type=="logical" or .invert==true or
       ((.inbound | includes($inbound)) and (.auth_user | includes($user)));
-    (.route.rules // []) as $rules |
+    [.route.rules[]? | select(sbctl_pair_helper|not)] as $rules |
     ([$rules | to_entries[] |
       select(.value | managed_public or (managed_user and .auth_user==[$user])) | .key][0] //
       ($rules | length)) as $boundary |

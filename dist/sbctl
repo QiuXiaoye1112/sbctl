@@ -832,6 +832,7 @@ apply_config_transaction() {
     error "配置含未命名入站或出站；请先运行 sbctl config migrate-tags。"
     return 1
   fi
+  _sync_proxy_fallback "$candidate" || return 1
   validate_candidate "$candidate" || return 1
   if [[ -n $meta_candidate ]]; then
     validate_metadata_candidate "$meta_candidate" \
@@ -2725,7 +2726,66 @@ _local_tag_for_ip() {
   printf 'local-%s' "$(printf '%s' "$ip" | tr ':.' '-')"
 }
 
+# Use a single-member selector to reference the live proxy, including its
+# credentials, without copying it into each domain binding.
+_ensure_proxy_fallback() {
+  local ip=$1 proxy=$2 tag six tmp
+  [[ $ip == *:* ]] && validate_tag "$proxy" || return 1
+  six="sbctl-v6-${ip//:/-}"
+  tag="local-pair-${ip//:/-}-via-$proxy"
+  tmp=$(temp_file) || return 1
+  if ! jq --arg ip "$ip" --arg tag "$tag" --arg six "$six" --arg proxy "$proxy" '
+    if any(.outbounds[]; .tag==$proxy and (.type=="socks" or .type=="http"))
+    then . else error("回退代理不存在") end |
+    if any(.dns.servers[]?; .tag=="sbctl-pair-dns") then .
+    else .dns.servers+= [{type:"local",tag:"sbctl-pair-dns"}] end |
+    reduce [
+      {type:"direct",tag:$six,inet6_bind_address:$ip,domain_resolver:{server:"sbctl-pair-dns",strategy:"ipv6_only"}},
+      {type:"selector",tag:$tag,outbounds:[$proxy]}
+    ][] as $out (.;
+      [.outbounds[] | select(.tag==$out.tag)] as $old |
+      if $old==[] then .outbounds+=[$out]
+      elif $old==[$out] then . else error("回退出站标签冲突") end)
+  ' "$CONFIG_FILE" >"$tmp"; then rm -f "$tmp"; return 1; fi
+  if ! jq -e --slurpfile old "$CONFIG_FILE" '.==$old[0]' "$tmp" >/dev/null; then
+    apply_candidate "$tmp" >/dev/null || { rm -f "$tmp"; return 1; }
+  fi
+  rm -f "$tmp"
+  printf '%s' "$tag"
+}
+
+# Rebuild adjacent helper rules from the managed domain rule after every edit.
+# A mixed DNS result must be narrowed before dialing, otherwise a failed IPv6
+# connection can use an unbound local IPv4 instead of the selected proxy.
+_sync_proxy_fallback() {
+  local candidate=$1 tmp
+  grep -q 'sbctl-pair-dns' "$candidate" || return 0
+  tmp=$(temp_file) || return 1
+  if ! jq "$(_sbctl_scoped_rule_filter)"'
+    # Adding a second resolver removes the implicit single-server
+    # default. Keep the first resolver for existing proxy server hostnames.
+    if (.dns.servers|length)==2 and .route.default_domain_resolver==null and
+       (.dns.servers[0].tag // "")!="" and any(.dns.servers[]; .tag=="sbctl-pair-dns")
+    then .route.default_domain_resolver=.dns.servers[0].tag else . end |
+    (.outbounds | INDEX(.tag)) as $outs |
+    .route.rules=[.route.rules[]? |
+      select((sbctl_pair_helper | not)) |
+      if (sbctl_managed_domain_rule or sbctl_user_domain_rule) and
+         (.outbound | startswith("local-pair-")) and $outs[.outbound].type=="selector" then
+        ("sbctl-v6-"+(.outbound|ltrimstr("local-pair-")|split("-via-")[0])) as $six |
+        if $outs[$six].type!="direct" then error("缺少 IPv6 出站") else . end |
+        del(.action,.outbound) as $scope |
+        {type:"logical",mode:"and",rules:[$scope,{ip_cidr:["::/0"]}]} as $match |
+        ($scope+{action:"resolve",server:"sbctl-pair-dns",strategy:"prefer_ipv6"}),
+        ($match+{action:"resolve",server:"sbctl-pair-dns",strategy:"ipv6_only"}),
+        ($match+{action:"route",outbound:$six}), .
+      else . end]
+  ' "$candidate" >"$tmp"; then rm -f "$tmp"; return 1; fi
+  mv "$tmp" "$candidate"
+}
+
 _ensure_local_outbound() {
+  if [[ ${2-} == 出站：* ]]; then _ensure_proxy_fallback "$1" "${2#出站：}"; return; fi
   local ip=$1 fallback_ip=${2-} tag tmp bind_field domain_strategy dns_tag=sbctl-local-dns
   tag=$(_local_tag_for_ip "$ip")
   if [[ -n $fallback_ip ]]; then
@@ -2852,6 +2912,10 @@ _sbctl_scoped_rule_filter() {
   _sbctl_managed_domain_rule_filter
   _sbctl_canonical_default_rule_filter
   cat <<'JQ'
+def sbctl_pair_helper:
+  (.action=="resolve" and .server=="sbctl-pair-dns") or
+  (.type=="logical" and .action=="route" and (.outbound // "" | startswith("sbctl-v6-")) and
+   .mode=="and" and .rules[1]=={ip_cidr:["::/0"]});
 def sbctl_user_scope:
   (.auth_user | type)=="array" and (.auth_user | length)==1 and
   (.auth_user[0] | type)=="string" and .auth_user[0]!="";
@@ -2952,13 +3016,16 @@ _short_ipv6() {
 # shellcheck disable=SC2016
 readonly SBCTL_DISPLAY_JQ='
   def display_index:
+    (.outbounds | INDEX(.tag)) as $outs |
     reduce .outbounds[]? as $o ({};
       $o.tag as $tag |
       if ($tag|type)!="string" or $tag=="direct" or has($tag) then .
       else
         ($o.inet4_bind_address // "") as $v4 |
         ($o.inet6_bind_address // "") as $v6 |
-        .[$tag]=(if $v4!="" and $v6!="" and ($o.domain_resolver.strategy? // $o.domain_strategy)=="prefer_ipv6" then
+        .[$tag]=(if $o.type=="selector" and ($tag|startswith("local-pair-")) then
+          ($outs["sbctl-v6-"+($tag|ltrimstr("local-pair-")|split("-via-")[0])].inet6_bind_address // $tag)+" → "+$o.outbounds[0]
+        elif $v4!="" and $v6!="" and ($o.domain_resolver.strategy? // $o.domain_strategy)=="prefer_ipv6" then
           ($v6|split(":")) as $parts |
           (if $parts[0]=="" then ":" else $parts[0] end) + ":...:" +
           (if $parts[-1]=="" then ":" else $parts[-1] end) + " → " + $v4
@@ -3511,10 +3578,14 @@ add_outbound() {
 select_outbound() {
   local __var=$1 include_direct=${2:-1} item answer selected inherit_inbound=${3-} inherit_user=${4-} inherited
   local scope=${5-} fallback_ip="" v4
-  local -a fallback_choices=()
+  local -a fallback_choices=() proxies=()
   local tags=() local_ips=() local_ip_tags=() local_raw_ips=()
   ((include_direct == 0)) || tags+=(direct)
-  while IFS= read -r item; do [[ -n $item ]] && tags+=("$item"); done < <(
+  while IFS= read -r item; do
+    [[ -n $item ]] || continue
+    tags+=("$item")
+    if [[ $scope == domain ]] && validate_tag "$item"; then proxies+=("出站：$item"); fi
+  done < <(
     jq -r '.outbounds[]?|select(.type=="socks" or .type=="http")|.tag' "$CONFIG_FILE"
   )
   # 检测本地 IP
@@ -3567,8 +3638,9 @@ select_outbound() {
       done
     fi
     [[ -n $ip ]] || { error "无法解析本地 IP。"; return 1; }
+    fallback_choices+=("${proxies[@]}")
     if [[ $ip == *:* && ${#fallback_choices[@]} -gt 0 ]]; then
-      choose answer "是否选择 IPv4 回退" "${fallback_choices[@]}" "不回退" || return 1
+      choose answer "是否选择 IPv4 回退（代理仅在无 IPv6 解析结果时使用）" "${fallback_choices[@]}" "不回退" || return 1
       if ((answer <= ${#fallback_choices[@]})); then fallback_ip=${fallback_choices[answer-1]}; fi
     fi
     selected=$(_ensure_local_outbound "$ip" "$fallback_ip") || { error "无法创建本地出口。"; return 1; }
@@ -3802,6 +3874,12 @@ delete_outbound() {
   fi
   [[ $tag != direct ]] || { warn "direct 出站不能删除。"; return 0; }
   outbound_exists "$tag" || die "找不到出站：$tag"
+  if jq -e --arg tag "$tag" --slurpfile meta "$META_FILE" '
+    [.outbounds[] | select(.type=="selector" and (.tag|startswith("local-pair-")) and .outbounds==[$tag]) | .tag] as $pairs |
+    any(.route.rules[]?.outbound, $meta[0].domainTemplates.bindings[]?.outbound; . as $t | $t!=null and ($pairs|index($t))!=null)
+  ' "$CONFIG_FILE" >/dev/null; then
+    warn "该代理仍用于 IPv4 回退，请先修改对应域名规则或模板。"; return 1
+  fi
   if jq -e --arg tag "$tag" '
     (.route.final == $tag) or
     ((del(.route.rules) | [.. | objects | to_entries[] |
@@ -3839,7 +3917,8 @@ delete_outbound() {
   confirm "删除出站 ${tag}？" N || return 0
   tmp=$(temp_file)
   jq --arg tag "$tag" '
-    .outbounds |= map(select(.tag!=$tag)) |
+    .outbounds |= map(select(.tag!=$tag and
+      ((.type=="selector" and (.tag|startswith("local-pair-")) and .outbounds==[$tag])|not))) |
     .route.rules = ((.route.rules // []) | map(select(.outbound!=$tag)))' "$CONFIG_FILE" >"$tmp" || { rm -f "$tmp"; return 1; }
   if ((binding_refs > 0 || user_refs > 0)); then
     metadata_candidate=$(temp_file)
@@ -3910,7 +3989,7 @@ _outbound_user_rules_safe() {
     def applicable:
       .type=="logical" or .invert==true or
       ((.inbound | includes($inbound)) and (.auth_user | includes($user)));
-    (.route.rules // []) as $rules |
+    [.route.rules[]? | select(sbctl_pair_helper|not)] as $rules |
     ([$rules | to_entries[] |
       select(.value | managed_public or (managed_user and .auth_user==[$user])) | .key][0] //
       ($rules | length)) as $boundary |
