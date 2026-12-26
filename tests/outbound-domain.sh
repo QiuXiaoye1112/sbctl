@@ -292,6 +292,12 @@ add_domain_rule in-test suffix OPENAI.COM socks-A
     local __var=$1 prompt=$2; shift 2
     local -a options=("$@")
     choose_prompts+=("$prompt")
+    if [[ $prompt == '是否选择 IPv4 回退' ]]; then
+      [[ $# == 3 && $1 == 192.0.2.123 && $2 == 198.51.100.9 && $3 == 不回退 ]] || return 1
+      [[ $fallback_answer != cancel ]] || return 1
+      printf -v "$__var" '%s' "$fallback_answer"
+      return 0
+    fi
     if [[ $prompt == '选择出站' ]]; then
       local i
       for ((i=0; i<${#options[@]}; i++)); do
@@ -340,6 +346,26 @@ add_domain_rule in-test suffix OPENAI.COM socks-A
       .domain_resolver.strategy=="ipv6_only" and (has("inet4_bind_address")|not) and
       (has("fallback_delay")|not)) and
     all(.outbounds[]; (.tag|startswith("local-prefer6-")|not))' "$CONFIG_FILE" >/dev/null
+
+  cp "$CONFIG_FILE" "$CASE/before-choice.json"
+  fallback_answer=cancel
+  if select_outbound choice_outbound 1 "" "" domain; then exit 1; fi
+  cmp "$CONFIG_FILE" "$CASE/before-choice.json"
+  fallback_answer=3
+  select_outbound choice_outbound 1 "" "" domain
+  [[ $choice_outbound == "$ipv6_tag" ]]
+  fallback_answer=1
+  select_outbound choice_outbound 1 "" "" domain
+  preferred_tag=$choice_outbound
+  fallback_answer=2
+  select_outbound choice_outbound 1 "" "" domain
+  [[ $preferred_tag != "$choice_outbound" ]]
+  select_outbound choice_outbound 1 "" "" domain
+  jq -e --arg a "$preferred_tag" --arg b "$choice_outbound" '
+    [.outbounds[] | select(.tag==$a or .tag==$b)] |
+    length==2 and all(.[]; .inet6_bind_address=="2001:db8::1234" and
+      .domain_resolver.strategy=="prefer_ipv6" and .fallback_delay=="300ms" and
+      .inet4_bind_address==(if .tag==$a then "192.0.2.123" else "198.51.100.9" end))' "$CONFIG_FILE" >/dev/null
 
   # Older configurations may still reference dual-stack outbounds.
   dual_tag=local-prefer6-legacy-a
@@ -394,8 +420,8 @@ add_domain_rule in-test suffix OPENAI.COM socks-A
   }
   desired_top='2001:db8::1234'
   choose_prompts=()
-  select_outbound choice_outbound 1
-  [[ $choice_outbound == local-2001-db8--1234 ]]
+  select_outbound choice_outbound 1 "" "" domain
+  [[ $choice_outbound == local-2001-db8--1234 && ${#choose_prompts[@]} == 1 ]]
   ! printf '%s\n' "${choose_prompts[@]}" | grep -Fxq 'IPv4 回退'
 
   eval "$original_choose"
@@ -440,7 +466,8 @@ if [[ -n ${SBCTL_REAL_SING_BOX_BIN:-} ]]; then
     exit 1
   }
   real_config="$MOCK/real-ipv6-check.json"
-  jq -n --argjson outbound "$(jq -c --arg tag "$ipv6_tag" '.outbounds[] | select(.tag==$tag)' "$CONFIG_FILE")" '
+  for check_tag in "$ipv6_tag" "$preferred_tag"; do
+  jq -n --argjson outbound "$(jq -c --arg tag "$check_tag" '.outbounds[] | select(.tag==$tag)' "$CONFIG_FILE")" '
     {
       log:{level:"warn"},
       dns:{servers:[{type:"local",tag:"sbctl-local-dns"}]},
@@ -450,6 +477,7 @@ if [[ -n ${SBCTL_REAL_SING_BOX_BIN:-} ]]; then
     }
   ' >"$real_config"
   "$SBCTL_REAL_SING_BOX_BIN" check -c "$real_config"
+  done
   printf 'real sing-box %s IPv6 config check passed.\n' "$real_version"
 fi
 printf 'sbctl outbound domain tests passed.\n'

@@ -71,12 +71,14 @@ _local_tag_for_ip() {
 }
 
 _ensure_local_outbound() {
-  local ip=$1 tag tmp bind_field domain_strategy dns_tag=sbctl-local-dns
+  local ip=$1 fallback_ip=${2-} tag tmp bind_field domain_strategy dns_tag=sbctl-local-dns
   tag=$(_local_tag_for_ip "$ip")
-  # sing-box uses inet4_bind_address / inet6_bind_address. Pair the bind
-  # address with a strict resolver strategy so the other address family is
-  # never used as a fallback.
-  if [[ $ip == *:* ]]; then
+  if [[ -n $fallback_ip ]]; then
+    [[ $ip == *:* ]] && validate_ipv4 "$fallback_ip" || return 1
+    tag="local-prefer6-${tag#local-}-${fallback_ip//./-}"
+    bind_field=inet6_bind_address
+    domain_strategy=prefer_ipv6
+  elif [[ $ip == *:* ]]; then
     bind_field=inet6_bind_address
     domain_strategy=ipv6_only
   else
@@ -85,6 +87,11 @@ _ensure_local_outbound() {
   fi
 
   if outbound_exists "$tag"; then
+    if [[ -n $fallback_ip ]]; then
+      jq -e --arg tag "$tag" --arg ip "$ip" --arg v4 "$fallback_ip" '
+        any(.outbounds[]; .tag==$tag and .type=="direct" and .inet6_bind_address==$ip and .inet4_bind_address==$v4)
+      ' "$CONFIG_FILE" >/dev/null || { error "双栈出站标签已被占用。"; return 1; }
+    fi
     # Upgrade local direct outbounds created before strict address-family
     # selection was added.
     if jq -e --arg tag "$tag" --arg dns_tag "$dns_tag" --arg strategy "$domain_strategy" '
@@ -120,13 +127,14 @@ _ensure_local_outbound() {
   fi
 
   tmp=$(temp_file)
-  jq --arg tag "$tag" --arg ip "$ip" --arg field "$bind_field" --arg dns_tag "$dns_tag" --arg strategy "$domain_strategy" '
+  jq --arg tag "$tag" --arg ip "$ip" --arg v4 "$fallback_ip" --arg field "$bind_field" --arg dns_tag "$dns_tag" --arg strategy "$domain_strategy" '
     .dns = (.dns // {}) |
     .dns.servers = (.dns.servers // []) |
     if any(.dns.servers[]?; .tag==$dns_tag) then .
     else .dns.servers += [{type:"local",tag:$dns_tag}]
     end |
-    .outbounds += [{type:"direct",tag:$tag,domain_resolver:{server:$dns_tag,strategy:$strategy}} + {($field):$ip}]' \
+    .outbounds += [{type:"direct",tag:$tag,domain_resolver:{server:$dns_tag,strategy:$strategy}} + {($field):$ip} +
+      (if $v4!="" then {inet4_bind_address:$v4,fallback_delay:"300ms"} else {} end)]' \
     "$CONFIG_FILE" >"$tmp"
   if apply_candidate "$tmp" >/dev/null; then
     printf '%s' "$tag"
@@ -847,6 +855,8 @@ add_outbound() {
 
 select_outbound() {
   local __var=$1 include_direct=${2:-1} item answer selected inherit_inbound=${3-} inherit_user=${4-} inherited
+  local scope=${5-} fallback_ip="" v4
+  local -a fallback_choices=()
   local tags=() local_ips=() local_ip_tags=() local_raw_ips=()
   ((include_direct == 0)) || tags+=(direct)
   while IFS= read -r item; do [[ -n $item ]] && tags+=("$item"); done < <(
@@ -861,6 +871,10 @@ select_outbound() {
     if ((!found)); then tags+=("$tag"); fi
     local_ips+=("$label")
     local_raw_ips+=("$ip")
+    if [[ $scope == domain ]] && validate_ipv4 "$ip"; then
+      for v4 in "${fallback_choices[@]}"; do [[ $v4 != "$ip" ]] || continue 2; done
+      fallback_choices+=("$ip")
+    fi
   done < <(ensure_config 2>/dev/null || true; detect_local_ips 2>/dev/null)
   ((${#tags[@]})) || { warn "没有可选出站。"; return 1; }
   # 构建显示标签
@@ -898,7 +912,11 @@ select_outbound() {
       done
     fi
     [[ -n $ip ]] || { error "无法解析本地 IP。"; return 1; }
-    selected=$(_ensure_local_outbound "$ip") || { error "无法创建本地出口。"; return 1; }
+    if [[ $ip == *:* && ${#fallback_choices[@]} -gt 0 ]]; then
+      choose answer "是否选择 IPv4 回退" "${fallback_choices[@]}" "不回退" || return 1
+      if ((answer <= ${#fallback_choices[@]})); then fallback_ip=${fallback_choices[answer-1]}; fi
+    fi
+    selected=$(_ensure_local_outbound "$ip" "$fallback_ip") || { error "无法创建本地出口。"; return 1; }
   fi
   printf -v "$__var" '%s' "$selected"
 }
@@ -952,7 +970,7 @@ add_domain_rule() {
       prompt_value domain "域名（多个用英文逗号分隔）" || return 0
       if normalized_domains=$(_normalize_domain_list "$domain"); then break; fi
     done
-    select_outbound outbound 1 || return 0
+    select_outbound outbound 1 "" "" domain || return 0
   fi
 
   if ((cli)); then

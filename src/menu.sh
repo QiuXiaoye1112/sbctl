@@ -266,7 +266,7 @@ user_outbound_detail_menu() {
         [[ $kind == 1 ]] && match=suffix || match=exact
         prompt_value domains "域名（多个请用英文逗号分隔）" || continue
         _normalize_domain_list "$domains" >/dev/null || { pause; continue; }
-        select_outbound outbound 1 || continue
+        select_outbound outbound 1 "" "" domain || continue
         run_menu_action outbound_user_domain_change add "$inbound" "$user" "$match" "$domains" "$outbound"; pause;;
       4) user_domain_delete_menu "$inbound" "$user";;
       0) return 0;; *) warn '无效选项。'; pause;;
@@ -469,13 +469,13 @@ apply_domain_template_menu() {
   local inbound=$1 user=${2-} name outbound
   select_domain_template name || return 1
   [[ -z $user ]] || _outbound_user_rules_safe "$CONFIG_FILE" "$inbound" "$user" || return 1
-  select_outbound outbound 1 || return 1
+  select_outbound outbound 1 "" "" domain || return 1
   apply_domain_template "$inbound" "$name" "$outbound" "$user"
 }
 
 change_inbound_template_outbound() {
   local inbound=$1 name=$2 user=${3-} outbound
-  select_outbound outbound 1 || return 1
+  select_outbound outbound 1 "" "" domain || return 1
   update_domain_template_outbound "$inbound" "$name" "$outbound" "$user"
 }
 
