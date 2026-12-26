@@ -293,11 +293,7 @@ add_domain_rule in-test suffix OPENAI.COM socks-A
     local -a options=("$@")
     choose_prompts+=("$prompt")
     if [[ $prompt == 是否选择* ]]; then
-      if [[ $# == 4 ]]; then
-        [[ $1 == socks-A && $2 == socks-B && $3 == http-A && $4 == 不回退 ]] || return 1
-      else
-        [[ $# == 6 && $1 == 192.0.2.123 && $2 == 198.51.100.9 && $3 == socks-A && $6 == 不回退 ]] || return 1
-      fi
+      [[ $# == 3 && $1 == 192.0.2.123 && $2 == 198.51.100.9 && $3 == 不回退 ]] || return 1
       [[ $fallback_answer != cancel ]] || return 1
       printf -v "$__var" '%s' "$fallback_answer"
       return 0
@@ -355,7 +351,7 @@ add_domain_rule in-test suffix OPENAI.COM socks-A
   fallback_answer=cancel
   if select_outbound choice_outbound 1 "" "" domain; then exit 1; fi
   cmp "$CONFIG_FILE" "$CASE/before-choice.json"
-  fallback_answer=6
+  fallback_answer=3
   select_outbound choice_outbound 1 "" "" domain
   [[ $choice_outbound == "$ipv6_tag" ]]
   fallback_answer=1
@@ -424,11 +420,10 @@ add_domain_rule in-test suffix OPENAI.COM socks-A
   }
   desired_top='2001:db8::1234'
   choose_prompts=()
-  fallback_answer=1
   select_outbound choice_outbound 1 "" "" domain
-  [[ ${#choose_prompts[@]} == 2 ]]
-  fallback_answer=3
-  select_outbound choice_outbound 1 "" "" domain
+  [[ ${#choose_prompts[@]} == 1 && $choice_outbound == "$ipv6_tag" ]]
+  # Existing proxy fallback bindings remain readable and safe to remove.
+  choice_outbound=$(_ensure_proxy_fallback 2001:db8::1234 http-A)
   [[ $(_outbound_display_name "$choice_outbound") == '2001:db8::1234 → http-A' ]]
   add_domain_rule plain-test exact proxy.example.org "$choice_outbound"
   # Isolate the generated rules from the unrelated global custom rules above.

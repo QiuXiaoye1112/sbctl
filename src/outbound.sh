@@ -922,14 +922,10 @@ add_outbound() {
 select_outbound() {
   local __var=$1 include_direct=${2:-1} item answer selected inherit_inbound=${3-} inherit_user=${4-} inherited
   local scope=${5-} fallback_ip="" v4
-  local -a fallback_choices=() proxies=()
+  local -a fallback_choices=()
   local tags=() local_ips=() local_ip_tags=() local_raw_ips=()
   ((include_direct == 0)) || tags+=(direct)
-  while IFS= read -r item; do
-    [[ -n $item ]] || continue
-    tags+=("$item")
-    if [[ $scope == domain ]] && validate_tag "$item"; then proxies+=("出站：$item"); fi
-  done < <(
+  while IFS= read -r item; do [[ -n $item ]] && tags+=("$item"); done < <(
     jq -r '.outbounds[]?|select(.type=="socks" or .type=="http")|.tag' "$CONFIG_FILE"
   )
   # 检测本地 IP
@@ -982,9 +978,8 @@ select_outbound() {
       done
     fi
     [[ -n $ip ]] || { error "无法解析本地 IP。"; return 1; }
-    fallback_choices+=("${proxies[@]}")
     if [[ $ip == *:* && ${#fallback_choices[@]} -gt 0 ]]; then
-      choose answer "是否选择 IPv4 回退（代理仅在无 IPv6 解析结果时使用）" "${fallback_choices[@]#出站：}" "不回退" || return 1
+      choose answer "是否选择 IPv4 回退" "${fallback_choices[@]}" "不回退" || return 1
       if ((answer <= ${#fallback_choices[@]})); then fallback_ip=${fallback_choices[answer-1]}; fi
     fi
     selected=$(_ensure_local_outbound "$ip" "$fallback_ip") || { error "无法创建本地出口。"; return 1; }
