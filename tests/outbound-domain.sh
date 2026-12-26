@@ -294,9 +294,9 @@ add_domain_rule in-test suffix OPENAI.COM socks-A
     choose_prompts+=("$prompt")
     if [[ $prompt == 是否选择* ]]; then
       if [[ $# == 4 ]]; then
-        [[ $1 == 出站：socks-A && $2 == 出站：socks-B && $3 == 出站：http-A && $4 == 不回退 ]] || return 1
+        [[ $1 == socks-A && $2 == socks-B && $3 == http-A && $4 == 不回退 ]] || return 1
       else
-        [[ $# == 6 && $1 == 192.0.2.123 && $2 == 198.51.100.9 && $3 == 出站：socks-A && $6 == 不回退 ]] || return 1
+        [[ $# == 6 && $1 == 192.0.2.123 && $2 == 198.51.100.9 && $3 == socks-A && $6 == 不回退 ]] || return 1
       fi
       [[ $fallback_answer != cancel ]] || return 1
       printf -v "$__var" '%s' "$fallback_answer"

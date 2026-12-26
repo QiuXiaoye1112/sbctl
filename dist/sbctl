@@ -3640,7 +3640,7 @@ select_outbound() {
     [[ -n $ip ]] || { error "无法解析本地 IP。"; return 1; }
     fallback_choices+=("${proxies[@]}")
     if [[ $ip == *:* && ${#fallback_choices[@]} -gt 0 ]]; then
-      choose answer "是否选择 IPv4 回退（代理仅在无 IPv6 解析结果时使用）" "${fallback_choices[@]}" "不回退" || return 1
+      choose answer "是否选择 IPv4 回退（代理仅在无 IPv6 解析结果时使用）" "${fallback_choices[@]#出站：}" "不回退" || return 1
       if ((answer <= ${#fallback_choices[@]})); then fallback_ip=${fallback_choices[answer-1]}; fi
     fi
     selected=$(_ensure_local_outbound "$ip" "$fallback_ip") || { error "无法创建本地出口。"; return 1; }
